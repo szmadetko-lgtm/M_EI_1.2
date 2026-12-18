@@ -293,6 +293,10 @@ SESSION_DAYS = 30
 # Bezpłatne źródła publiczne; nie wymagają kluczy API.
 SEC_TICKERS_CACHE = None
 SEC_TICKERS_CACHE_AT = 0
+EXCHANGE_TICKERS_CACHE = None
+EXCHANGE_TICKERS_CACHE_AT = 0
+GLOBAL_TICKERS_CACHE = None
+GLOBAL_TICKERS_CACHE_AT = 0
 STOCK_SEARCH_CACHE = {}
 STOCK_CHART_CACHE = {}
 WEB_SEARCH_CACHE = {}
@@ -397,28 +401,116 @@ def save_history(username, category, query):
 
 
 def get_sec_tickers():
-    """Publiczny katalog spółek z SEC (głównie rynek USA), bez klucza API."""
+    """Katalog emitentów SEC — szeroka baza amerykańskich spółek publicznych."""
     global SEC_TICKERS_CACHE, SEC_TICKERS_CACHE_AT
     if SEC_TICKERS_CACHE is not None and time.time() - SEC_TICKERS_CACHE_AT < 86400:
         return SEC_TICKERS_CACHE
     url = "https://www.sec.gov/files/company_tickers_exchange.json"
-    request = Request(url, headers={"User-Agent": "M&E-AI educational project contact: public-data@example.com", "Accept": "application/json"})
-    payload = fetch_json_request(request, timeout=25)
+    request = Request(url, headers={"User-Agent": "Military and Economy Informations public market-data app contact: support@example.com", "Accept": "application/json"})
+    payload = fetch_json_request(request, timeout=15)
     fields = payload.get("fields", [])
     rows = payload.get("data", [])
     records = []
     for row in rows:
         item = dict(zip(fields, row))
-        ticker = str(item.get("ticker") or "").strip().upper()
+        raw_ticker = str(item.get("ticker") or "").strip().upper()
         name = str(item.get("name") or "").strip()
-        if ticker and name:
-            records.append({"symbol": ticker, "name": name, "exchange": item.get("exchange") or "USA", "country": "USA", "stooq_symbol": ticker.lower().replace(".", "-") + ".us"})
+        if raw_ticker and name:
+            # Yahoo Finance używa łącznika dla części symboli klas akcji (np. BRK-B).
+            ticker = raw_ticker.replace(".", "-")
+            records.append({"symbol": ticker, "name": name, "exchange": item.get("exchange") or "USA", "country": "USA", "stooq_symbol": ticker.lower() + ".us", "catalog": "SEC"})
     SEC_TICKERS_CACHE = records
     SEC_TICKERS_CACHE_AT = time.time()
     return records
 
 
+def get_exchange_tickers():
+    """Katalog symboli notowanych w USA z plików Nasdaq Trader (Nasdaq i inne giełdy)."""
+    global EXCHANGE_TICKERS_CACHE, EXCHANGE_TICKERS_CACHE_AT
+    if EXCHANGE_TICKERS_CACHE is not None and time.time() - EXCHANGE_TICKERS_CACHE_AT < 86400:
+        return EXCHANGE_TICKERS_CACHE
+    records = []
+    sources = (
+        ("https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqtraded.txt", "nasdaq"),
+        ("https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt", "other"),
+    )
+    exchange_names = {"Q": "NASDAQ", "N": "NYSE", "A": "NYSE American", "P": "NYSE Arca", "Z": "Cboe BZX", "V": "IEX"}
+    for url, kind in sources:
+        try:
+            request = Request(url, headers={"User-Agent": "Mozilla/5.0 Military and Economy Informations", "Accept": "text/plain,*/*"})
+            with urlopen(request, timeout=12) as response:
+                raw = response.read().decode("utf-8", errors="replace")
+            reader = csv.DictReader(io.StringIO(raw), delimiter="|")
+            for item in reader:
+                symbol = str(item.get("Symbol") or item.get("ACT Symbol") or "").strip().upper()
+                name = str(item.get("Security Name") or "").strip()
+                test_issue = str(item.get("Test Issue") or "N").strip().upper()
+                etf = str(item.get("ETF") or "N").strip().upper()
+                exchange_code = str(item.get("Listing Exchange") or item.get("Exchange") or "").strip().upper()
+                if not symbol or not name or test_issue == "Y" or etf == "Y" or "|" in symbol:
+                    continue
+                symbol = symbol.replace(".", "-")
+                records.append({"symbol": symbol, "name": name, "exchange": exchange_names.get(exchange_code, exchange_code or "USA"), "country": "USA", "stooq_symbol": symbol.lower() + ".us", "catalog": "Nasdaq Trader"})
+        except Exception:
+            # Jeżeli jeden z katalogów jest chwilowo niedostępny, wykorzystujemy drugi.
+            continue
+    # Unikalne symbole; pierwszeństwo ma wpis z katalogu Nasdaq Trader.
+    unique = {}
+    for record in records:
+        unique.setdefault(record["symbol"], record)
+    EXCHANGE_TICKERS_CACHE = list(unique.values()) or None
+    EXCHANGE_TICKERS_CACHE_AT = time.time()
+    return EXCHANGE_TICKERS_CACHE or []
+
+
+def get_global_tickers():
+    """Globalny katalog referencyjny: około 49 tys. spółek z wielu giełd.
+    Katalog zawiera symbole i nazwy, nie kursy; notowania pobieramy osobno z Yahoo/Stooq.
+    """
+    global GLOBAL_TICKERS_CACHE, GLOBAL_TICKERS_CACHE_AT
+    if GLOBAL_TICKERS_CACHE is not None and time.time() - GLOBAL_TICKERS_CACHE_AT < 86400:
+        return GLOBAL_TICKERS_CACHE
+
+    url = "https://raw.githubusercontent.com/adanos-software/free-ticker-database/main/data/tickers.csv"
+    request = Request(url, headers={"User-Agent": "Military and Economy Informations public stock directory", "Accept": "text/csv,*/*"})
+    with urlopen(request, timeout=25) as response:
+        raw = response.read(12 * 1024 * 1024 + 1)
+    if len(raw) > 12 * 1024 * 1024:
+        raise RuntimeError("Globalny katalog spółek przekroczył bezpieczny limit rozmiaru.")
+
+    suffix_by_exchange = {
+        "LSE": ".L", "TSE": ".T", "HKEX": ".HK", "BSE_IN": ".BO", "NSE_IN": ".NS",
+        "XETRA": ".DE", "FWB": ".F", "TSX": ".TO", "TSXV": ".V", "ASX": ".AX",
+        "KRX": ".KS", "KOSDAQ": ".KQ", "B3": ".SA", "GPW": ".WA", "WSE": ".WA",
+        "SIX": ".SW", "SWX": ".SW", "MIL": ".MI", "BME": ".MC", "EURONEXT_PARIS": ".PA",
+        "EURONEXT_AMSTERDAM": ".AS", "EURONEXT_BRUSSELS": ".BR", "EURONEXT_LISBON": ".LS",
+        "NASDAQ": "", "NYSE": "", "NYSE ARCA": "", "OTC": "",
+    }
+    records = []
+    reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig", errors="replace")))
+    for item in reader:
+        if str(item.get("asset_type") or "").strip().casefold() != "stock":
+            continue
+        ticker = str(item.get("ticker") or "").strip().upper()
+        name = str(item.get("name") or "").strip()
+        exchange = str(item.get("exchange") or "").strip()
+        country = str(item.get("country") or "International").strip()
+        if not ticker or not name:
+            continue
+        suffix = suffix_by_exchange.get(exchange.upper(), "")
+        # W katalogu są też tickery już zapisane z sufiksem dostawcy.
+        symbol = ticker if "." in ticker or not suffix else ticker + suffix
+        records.append({"symbol": symbol, "name": name, "exchange": exchange,
+                        "country": country, "stooq_symbol": ticker.lower(), "catalog": "Global ticker database"})
+    if not records:
+        raise RuntimeError("Globalny katalog spółek nie zawiera poprawnych wpisów.")
+    GLOBAL_TICKERS_CACHE = records
+    GLOBAL_TICKERS_CACHE_AT = time.time()
+    return records
+
+
 def stock_search(query):
+    """Wyszukiwanie międzynarodowe Yahoo + duże katalogi emitentów i giełd USA."""
     query = query.strip()[:80]
     if len(query) < 2:
         return []
@@ -426,25 +518,42 @@ def stock_search(query):
     cached = STOCK_SEARCH_CACHE.get(key)
     if cached and time.time() - cached[0] < 3600:
         return cached[1]
+
     records = []
-    # Yahoo Finance public search covers many international exchanges, not only SEC filers.
+    # Yahoo Finance wyszukuje również symbole z giełd poza USA.
     try:
-        url = "https://query1.finance.yahoo.com/v1/finance/search?" + urlencode({"q": query, "quotesCount": 15, "newsCount": 0, "listsCount": 0})
-        payload = fetch_json(url, timeout=9)
+        url = "https://query1.finance.yahoo.com/v1/finance/search?" + urlencode({"q": query, "quotesCount": 100, "newsCount": 0, "listsCount": 0, "enableFuzzyQuery": "true"})
+        payload = fetch_json(url, timeout=14)
         for q in payload.get("quotes", []):
             symbol = str(q.get("symbol") or "").strip().upper()
             name = str(q.get("shortname") or q.get("longname") or symbol).strip()
             if symbol and name and q.get("quoteType") == "EQUITY":
-                records.append({"symbol": symbol, "name": name, "exchange": q.get("exchange") or q.get("exchDisp") or "", "country": q.get("region") or "International", "stooq_symbol": symbol.lower()})
+                records.append({"symbol": symbol, "name": name, "exchange": q.get("exchange") or q.get("exchDisp") or "", "country": q.get("region") or "International", "stooq_symbol": symbol.lower(), "catalog": "Yahoo Finance"})
     except Exception:
         pass
-    if not records:
-        records = get_sec_tickers()
-    exact = [r for r in records if r["symbol"].casefold() == key]
-    matches = exact + [r for r in records if key in r["name"].casefold() and r not in exact]
-    if not exact:
-        matches += [r for r in records if key in r["symbol"].casefold() and r not in matches]
-    results = [{k: r[k] for k in ("symbol", "name", "exchange", "country", "stooq_symbol")} for r in matches[:15]]
+
+    # Nie ograniczamy wyszukiwania do 15 wyników Yahoo: uzupełniamy je katalogami giełd.
+    # Globalny katalog uzupełnia wyszukiwanie dla giełd spoza USA.
+    for loader in (get_global_tickers, get_exchange_tickers, get_sec_tickers):
+        try:
+            records.extend(loader())
+        except Exception:
+            continue
+
+    unique = {}
+    for record in records:
+        symbol = str(record.get("symbol") or "").strip().upper()
+        name = str(record.get("name") or "").strip()
+        if symbol and name:
+            unique.setdefault(symbol, {k: record.get(k, "") for k in ("symbol", "name", "exchange", "country", "stooq_symbol")})
+    all_records = list(unique.values())
+    qnorm = key.strip()
+    exact = [r for r in all_records if r["symbol"].casefold() == qnorm]
+    ticker_prefix = [r for r in all_records if r["symbol"].casefold().startswith(qnorm) and r not in exact]
+    name_prefix = [r for r in all_records if r["name"].casefold().startswith(qnorm) and r not in exact and r not in ticker_prefix]
+    name_contains = [r for r in all_records if qnorm in r["name"].casefold() and r not in exact and r not in ticker_prefix and r not in name_prefix]
+    ticker_contains = [r for r in all_records if qnorm in r["symbol"].casefold() and r not in exact and r not in ticker_prefix and r not in name_prefix and r not in name_contains]
+    results = (exact + ticker_prefix + name_prefix + name_contains + ticker_contains)[:40]
     STOCK_SEARCH_CACHE[key] = (time.time(), results)
     return results
 
@@ -1008,7 +1117,7 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 @media(max-width:700px){.ai-grid{grid-template-columns:1fr}.modal-card{padding:15px}.topbar{align-items:flex-start}.top-actions{justify-content:flex-end}}
 @media(min-width:1500px){body[data-device="tv"]{font-size:18px}body[data-device="tv"] main{max-width:1800px}body[data-device="tv"] .chart-wrap{height:460px}}
 
-.compare-selectors{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:18px 0}.compare-selectors label{display:flex;flex-direction:column;gap:7px;color:#a8b7c0;font-size:11px}.compare-selectors select{width:100%}.comparison-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:14px}.compare-country{padding:16px;min-width:0}.compare-country h4{font-size:18px;margin:0 0 4px}.compare-capital{color:#91a2ac;font-size:11px;margin-bottom:12px}.compare-group-title{color:var(--mint);font:10px 'DM Mono';letter-spacing:1.2px;margin:16px 0 8px;padding-bottom:7px;border-bottom:1px solid var(--line)}.compare-metric{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid #22313c}.compare-metric span{font-size:11px;color:#a9bac4}.compare-metric strong{display:block;font-size:12px;text-align:right;overflow-wrap:anywhere}.compare-metric small{display:block;color:#81919c;font-size:9px;text-align:right;margin-top:3px}.compare-badge{display:inline-block;margin-top:4px;padding:3px 6px;border-radius:4px;background:#1a3b32;color:#8ce4c5;font:9px 'DM Mono'}.compare-badge.neutral{background:#263640;color:#b9c8d0}.compare-badge.loss{background:#38252a;color:#f0a2a2}
+.compare-selectors{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:18px 0}.compare-selectors label{display:flex;flex-direction:column;gap:7px;color:#a8b7c0;font-size:11px}.compare-selectors select,.compare-selectors input{width:100%}.comparison-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:14px}.compare-country{padding:16px;min-width:0}.compare-country h4{font-size:18px;margin:0 0 4px}.compare-capital{color:#91a2ac;font-size:11px;margin-bottom:12px}.compare-group-title{color:var(--mint);font:10px 'DM Mono';letter-spacing:1.2px;margin:16px 0 8px;padding-bottom:7px;border-bottom:1px solid var(--line)}.compare-metric{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid #22313c}.compare-metric span{font-size:11px;color:#a9bac4}.compare-metric strong{display:block;font-size:12px;text-align:right;overflow-wrap:anywhere}.compare-metric small{display:block;color:#81919c;font-size:9px;text-align:right;margin-top:3px}.compare-badge{display:inline-block;margin-top:4px;padding:3px 6px;border-radius:4px;background:#1a3b32;color:#8ce4c5;font:9px 'DM Mono'}.compare-badge.neutral{background:#263640;color:#b9c8d0}.compare-badge.loss{background:#38252a;color:#f0a2a2}
 @media(max-width:700px){.compare-selectors,.comparison-columns{grid-template-columns:1fr}}
 </style></head><body>
 <div class="shell">
@@ -1035,20 +1144,20 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 <div class="eyebrow">COUNTRY COMPARISON</div><h3>Porównanie państw</h3>
 <p class="desc">Wybierz dwa państwa. Dane są zestawiane wskaźnik po wskaźniku. „Przewaga” oznacza wyłącznie lepszy wynik według kierunku danego wskaźnika, a nie ogólną ocenę państwa. Przy wskaźnikach neutralnych pokazujemy, które państwo ma większą wartość.</p>
 <div class="compare-selectors">
- <label><span>Pierwsze państwo</span><select id="compare-country-a"></select></label>
- <label><span>Drugie państwo</span><select id="compare-country-b"></select></label>
+ <label><span>Pierwsze państwo</span><input id="compare-country-a-search" type="text" list="compare-country-a-options" autocomplete="off" placeholder="Wpisz nazwę państwa, np. Polska"><datalist id="compare-country-a-options"></datalist><select id="compare-country-a" aria-hidden="true" tabindex="-1" style="display:none"></select></label>
+ <label><span>Drugie państwo</span><input id="compare-country-b-search" type="text" list="compare-country-b-options" autocomplete="off" placeholder="Wpisz nazwę państwa, np. Niemcy"><datalist id="compare-country-b-options"></datalist><select id="compare-country-b" aria-hidden="true" tabindex="-1" style="display:none"></select></label>
 </div>
 <div id="comparison-status" class="muted" style="margin:12px 0">Wybierz dwa państwa, aby rozpocząć porównanie.</div>
 <div id="comparison-columns" class="comparison-columns"></div>
 </section></div>
 <div class="page-view" data-view="markets"><section class="panel" id="markets" style="padding:22px;margin-top:24px">
 <div class="eyebrow">GLOBAL EQUITY MARKETS</div><h3>Giełdy i notowania spółek</h3>
-<p class="desc">Wyszukuj spółki z wielu giełd na świecie dzięki publicznemu wyszukiwaniu Yahoo Finance (awaryjnie SEC). Wykresy pokazują historyczne notowania dzienne, nie gwarantowane dane na żywo.</p>
+<p class="desc">Wyszukuj około 49 tys. spółek z ponad 80 giełd i około 97 krajów, a także dodatkowe wpisy z katalogów Nasdaq Trader i SEC. Wykresy pokazują dostępne historyczne notowania dzienne.</p>
 <div class="market-search"><input id="stock-query" autocomplete="off" placeholder="Wpisz nazwę firmy lub ticker, np. Apple / AAPL"><button id="stock-search-button" type="button">SZUKAJ</button><div id="stock-suggestions" class="suggestions" hidden></div></div>
-<div id="stock-status" class="muted">Darmowa wyszukiwarka spółek USA — bez klucza API.</div>
+<div id="stock-status" class="muted">Wyszukiwarka międzynarodowa + globalny katalog ok. 49 tys. spółek z ponad 80 giełd, katalogi Nasdaq, NYSE i SEC. Bez płatnego klucza API.</div>
 <div id="stock-detail" class="stock-detail panel"><div class="section-head"><div><div class="eyebrow">PROFIL SPÓŁKI</div><h3 id="stock-title">—</h3></div><span class="live" id="stock-symbol">—</span></div><div class="stock-meta" id="stock-meta"></div><div class="chart-wrap"><canvas id="stock-chart" aria-label="Wykres historycznych cen akcji"></canvas><div id="stock-tooltip" class="chart-tooltip" hidden></div></div><div id="stock-chart-note" class="market-disclaimer"></div></div>
-<div class="market-panels"><div class="mover-list"><b>Największe wzrosty (koszyk obserwowanych spółek)</b><div id="stock-gainers" class="muted">Pobieranie…</div></div><div class="mover-list"><b>Największe spadki (koszyk obserwowanych spółek)</b><div id="stock-losers" class="muted">Pobieranie…</div></div></div>
-<p class="market-disclaimer">Zestawienie wzrostów/spadków korzysta z publicznego screenera Yahoo Finance; przy niedostępności serwisu pokazuje ograniczony koszyk dużych spółek. To ranking historycznej zmiany, nie lista „opłacalnych” inwestycji. Notowania mogą być opóźnione i nie są ofertą kupna ani sprzedaży. Źródła: SEC Company Tickers (katalog spółek raportujących w USA), Stooq i awaryjnie Yahoo Finance (historia dzienna). Brak gwarancji notowań na żywo; nie wszystkie symbole i giełdy są dostępne.</p>
+<div class="market-panels"><div class="mover-list"><b>Największe wzrosty na rynku</b><div id="stock-gainers" class="muted">Pobieranie…</div></div><div class="mover-list"><b>Największe spadki na rynku</b><div id="stock-losers" class="muted">Pobieranie…</div></div></div><p class="market-disclaimer">Ranking wzrostów i spadków bazuje na rzeczywistych dziennych zmianach kursów (kurs względem poprzedniego zamknięcia), niezależnie od wyszukiwań użytkowników. Dostępny bezpłatny ranking obejmuje rynek USA i może być opóźniony. Ostatnia aktualizacja: <span id="stock-movers-updated">—</span>.</p>
+<p class="market-disclaimer">Wyszukiwarka łączy Yahoo Finance, globalny katalog referencyjny tickerów (około 49 tys. spółek), katalog Nasdaq Trader oraz katalog emitentów SEC. Globalny katalog służy do odnajdywania nazw i symboli — nie dostarcza cen. Wykres pojawi się tylko wtedy, gdy dostawca notowań udostępnia historię dla danego symbolu. Dane rynkowe mogą być opóźnione i nie są gwarantowane jako czasu rzeczywistego.</p>
 </section></div>
 <div class="page-view" data-view="currency"><section class="panel" id="currency" style="padding:22px;margin-top:24px"><div class="eyebrow">FOREIGN EXCHANGE</div><h3>Kursy walut</h3><p class="desc">Wybierz walutę bazową i docelową lub wpisz kod waluty albo nazwę kraju. Dane referencyjne Europejskiego Banku Centralnego przez Frankfurter API, nie notowania transakcyjne na żywo.</p><div class="currency-controls"><select id="currency-base"></select><input id="currency-base-search" list="currency-options-base" placeholder="Wpisz walutę lub kraj bazowy"><datalist id="currency-options-base"></datalist><select id="currency-quote"></select><input id="currency-quote-search" list="currency-options-quote" placeholder="Wpisz walutę lub kraj docelowy"><datalist id="currency-options-quote"></datalist></div><button id="currency-load" type="button">POKAŻ KURS I WYKRES</button><div id="currency-value" class="stock-meta"></div><div id="currency-detail"><div class="chart-wrap"><canvas id="currency-chart"></canvas></div></div><div class="market-panels"><div class="mover-list"><b>Waluty najmocniejsze względem EUR (ostatni okres)</b><div id="fx-gainers" class="muted">Pobieranie…</div></div><div class="mover-list"><b>Waluty najsłabsze względem EUR (ostatni okres)</b><div id="fx-losers" class="muted">Pobieranie…</div></div></div><p class="market-disclaimer">Zmiany historyczne nie stanowią prognozy ani rekomendacji inwestycyjnej.</p></section></div>
 <div class="page-view" data-view="counter"><section class="panel" id="counter" style="padding:22px;margin-top:24px">
@@ -1106,6 +1215,8 @@ const UI_TEXT={
  'Analizuj państwa.':{en:'Analyze countries.',de:'Länder analysieren.',es:'Analiza países.',zh:'分析国家。',fr:'Analysez les pays.',pt:'Analise países.',ru:'Анализируйте страны.',ja:'国を分析する。',it:'Analizza i paesi.',ar:'حلّل الدول.'},
  'Odkrywaj dane.':{en:'Explore data.',de:'Daten entdecken.',es:'Explora los datos.',zh:'探索数据。',fr:'Explorez les données.',pt:'Explore os dados.',ru:'Изучайте данные.',ja:'データを発見する。',it:'Esplora i dati.',ar:'اكتشف البيانات.'},
  'Wybierz państwo':{en:'Select a country',de:'Land auswählen',es:'Selecciona un país',zh:'选择国家',fr:'Choisir un pays',pt:'Escolha um país',ru:'Выберите страну',ja:'国を選択',it:'Seleziona un paese',ar:'اختر دولة'},
+ 'Wybierz państwo z podpowiedzi listy lub wpisz pełną nazwę.':{en:'Choose a country from the suggestions or enter its full name.',de:'Wähle ein Land aus den Vorschlägen oder gib den vollständigen Namen ein.',es:'Elige un país de las sugerencias o escribe su nombre completo.',zh:'请从建议中选择国家，或输入完整名称。',fr:'Choisissez un pays dans les suggestions ou saisissez son nom complet.',pt:'Escolha um país nas sugestões ou digite o nome completo.',ru:'Выберите страну из подсказок или введите полное название.',ja:'候補から国を選ぶか、正式名称を入力してください。',it:'Scegli un paese dai suggerimenti o inserisci il nome completo.',ar:'اختر دولة من الاقتراحات أو أدخل اسمها الكامل.'},
+ 'Brak historii do narysowania':{en:'No price history to display',de:'Keine Kursdaten zum Anzeigen',es:'No hay historial de precios',zh:'没有可显示的价格历史',fr:'Aucun historique de cours à afficher',pt:'Não há histórico de preços',ru:'Нет истории котировок для отображения',ja:'表示できる価格履歴がありません',it:'Nessuno storico prezzi da visualizzare',ar:'لا يوجد سجل أسعار للعرض'},
  'POPULACJA':{en:'POPULATION',de:'BEVÖLKERUNG',es:'POBLACIÓN',zh:'人口',fr:'POPULATION',pt:'POPULAÇÃO',ru:'НАСЕЛЕНИЕ',ja:'人口',it:'POPOLAZIONE',ar:'السكان'},
  'PKB (USD)':{en:'GDP (USD)',de:'BIP (USD)',es:'PIB (USD)',zh:'国内生产总值（美元）',fr:'PIB (USD)',pt:'PIB (USD)',ru:'ВВП (USD)',ja:'GDP (USD)',it:'PIL (USD)',ar:'الناتج المحلي (دولار)'},
  'WYDATKI WOJSKOWE / PKB':{en:'MILITARY SPENDING / GDP',de:'MILITÄRAUSGABEN / BIP',es:'GASTO MILITAR / PIB',zh:'军费 / GDP',fr:'DÉPENSES MILITAIRES / PIB',pt:'GASTOS MILITARES / PIB',ru:'ВОЕННЫЕ РАСХОДЫ / ВВП',ja:'軍事費 / GDP',it:'SPESE MILITARI / PIL',ar:'الإنفاق العسكري / الناتج'},
@@ -1249,7 +1360,7 @@ addUI('Wyszukuj spółki według nazwy lub symbolu, otwieraj wykresy dziennych c
 addUI('Witaj w M&E-AI. Wybierz państwo z listy i zadaj pytanie o dostępne dane publiczne.',['Welcome to M&E-AI. Select a country and ask about available public data.','Willkommen bei M&E-AI. Wähle ein Land und frage nach verfügbaren öffentlichen Daten.','Bienvenido a M&E-AI. Selecciona un país y pregunta por los datos públicos disponibles.','欢迎使用 M&E-AI。选择一个国家并询问可用的公开数据。','Bienvenue dans M&E-AI. Choisissez un pays et posez une question sur les données publiques disponibles.','Bem-vindo ao M&E-AI. Escolha um país e pergunte sobre os dados públicos disponíveis.','Добро пожаловать в M&E-AI. Выберите страну и задайте вопрос об открытых данных.','M&E-AIへようこそ。国を選択し、利用可能な公開データについて質問してください。','Benvenuto in M&E-AI. Seleziona un paese e chiedi informazioni sui dati pubblici disponibili.','مرحباً بك في M&E-AI. اختر دولة واسأل عن البيانات العامة المتاحة.']);
 addUI('Załóż konto lub zaloguj się, aby korzystać z giełdy, wyszukiwania internetowego i własnej historii.',['Create an account or log in to use markets, web search and your personal history.','Erstelle ein Konto oder melde dich an, um Börsen, Websuche und deinen Verlauf zu nutzen.','Crea una cuenta o inicia sesión para usar los mercados, la búsqueda web y tu historial.','注册或登录以使用股市、网络搜索和个人历史记录。','Créez un compte ou connectez-vous pour utiliser les marchés, la recherche web et votre historique.','Crie uma conta ou entre para usar os mercados, a pesquisa na web e seu histórico.','Создайте аккаунт или войдите, чтобы пользоваться биржами, веб-поиском и историей.','市場、ウェブ検索、個人履歴を利用するにはアカウントを作成するかログインしてください。','Crea un account o accedi per usare i mercati, la ricerca web e la cronologia personale.','أنشئ حساباً أو سجّل الدخول لاستخدام الأسواق والبحث على الويب وسجلك الشخصي.']);
 addUI('Projekt edukacyjny • dane mogą być niepełne lub opóźnione',['Educational project • data may be incomplete or delayed','Bildungsprojekt • Daten können unvollständig oder verzögert sein','Proyecto educativo • los datos pueden estar incompletos o retrasados','教育项目 • 数据可能不完整或有延迟','Projet éducatif • les données peuvent être incomplètes ou retardées','Projeto educativo • os dados podem estar incompletos ou atrasados','Учебный проект • данные могут быть неполными или запаздывать','教育プロジェクト • データが不完全または遅延する場合があります','Progetto educativo • i dati potrebbero essere incompleti o in ritardo','مشروع تعليمي • قد تكون البيانات غير مكتملة أو متأخرة']);
-function setLocalizedPlaceholders(){const p={pl:['Wpisz nazwę firmy lub ticker, np. Apple / AAPL','Czego mam poszukać w internecie?','Zapytaj M&E-AI o dane lub informacje...'],en:['Enter company name or ticker, e.g. Apple / AAPL','What should I search for on the web?','Ask M&E-AI about data or information...'],de:['Firmennamen oder Ticker eingeben, z. B. Apple / AAPL','Wonach soll ich im Internet suchen?','Frage M&E-AI nach Daten oder Informationen...'],es:['Escribe el nombre o símbolo, p. ej. Apple / AAPL','¿Qué debo buscar en internet?','Pregunta a M&E-AI sobre datos o información...'],zh:['输入公司名称或股票代码，例如 Apple / AAPL','你想在网上搜索什么？','向 M&E-AI 询问数据或信息…'],fr:['Saisissez le nom ou le symbole, ex. Apple / AAPL','Que dois-je rechercher sur Internet ?','Demandez des données ou des informations à M&E-AI…'],pt:['Digite o nome ou ticker, ex. Apple / AAPL','O que devo pesquisar na internet?','Pergunte ao M&E-AI sobre dados ou informações…'],ru:['Введите название компании или тикер, например Apple / AAPL','Что искать в интернете?','Спросите M&E-AI о данных или информации…'],ja:['会社名またはティッカーを入力（例：Apple / AAPL）','ウェブで何を検索しますか？','データや情報について M&E-AI に質問…'],it:['Inserisci nome o ticker, es. Apple / AAPL','Che cosa devo cercare sul web?','Chiedi a M&E-AI dati o informazioni…'],ar:['أدخل اسم الشركة أو رمزها، مثل Apple / AAPL','ما الذي تريد البحث عنه على الإنترنت؟','اسأل M&E-AI عن البيانات أو المعلومات…']};const a=p[currentLanguage]||p.pl;$('stock-query').placeholder=a[0];$('question').placeholder=a[2];const counterNames={pl:'Np. PlayStation 5 Slim 1 TB',en:'E.g. PlayStation 5 Slim 1 TB',de:'Z. B. PlayStation 5 Slim 1 TB',es:'P. ej. PlayStation 5 Slim 1 TB',zh:'例如 PlayStation 5 Slim 1 TB',fr:'Ex. PlayStation 5 Slim 1 TB',pt:'Ex.: PlayStation 5 Slim 1 TB',ru:'Напр. PlayStation 5 Slim 1 TB',ja:'例：PlayStation 5 Slim 1 TB',it:'Es. PlayStation 5 Slim 1 TB',ar:'مثال: PlayStation 5 Slim 1 TB'};$('counter-name').placeholder=counterNames[currentLanguage]||counterNames.pl;const fx=currentLanguage==='en'?['Base currency or country','Target currency or country']:currentLanguage==='de'?['Basiswährung oder Land','Zielwährung oder Land']:['Waluta lub kraj bazowy','Waluta lub kraj docelowy'];$('currency-base-search').placeholder=fx[0];$('currency-quote-search').placeholder=fx[1];}
+function setLocalizedPlaceholders(){const p={pl:['Wpisz nazwę firmy lub ticker, np. Apple / AAPL','Czego mam poszukać w internecie?','Zapytaj M&E-AI o dane lub informacje...'],en:['Enter company name or ticker, e.g. Apple / AAPL','What should I search for on the web?','Ask M&E-AI about data or information...'],de:['Firmennamen oder Ticker eingeben, z. B. Apple / AAPL','Wonach soll ich im Internet suchen?','Frage M&E-AI nach Daten oder Informationen...'],es:['Escribe el nombre o símbolo, p. ej. Apple / AAPL','¿Qué debo buscar en internet?','Pregunta a M&E-AI sobre datos o información...'],zh:['输入公司名称或股票代码，例如 Apple / AAPL','你想在网上搜索什么？','向 M&E-AI 询问数据或信息…'],fr:['Saisissez le nom ou le symbole, ex. Apple / AAPL','Que dois-je rechercher sur Internet ?','Demandez des données ou des informations à M&E-AI…'],pt:['Digite o nome ou ticker, ex. Apple / AAPL','O que devo pesquisar na internet?','Pergunte ao M&E-AI sobre dados ou informações…'],ru:['Введите название компании или тикер, например Apple / AAPL','Что искать в интернете?','Спросите M&E-AI о данных или информации…'],ja:['会社名またはティッカーを入力（例：Apple / AAPL）','ウェブで何を検索しますか？','データや情報について M&E-AI に質問…'],it:['Inserisci nome o ticker, es. Apple / AAPL','Che cosa devo cercare sul web?','Chiedi a M&E-AI dati o informazioni…'],ar:['أدخل اسم الشركة أو رمزها، مثل Apple / AAPL','ما الذي تريد البحث عنه على الإنترنت؟','اسأل M&E-AI عن البيانات أو المعلومات…']};const a=p[currentLanguage]||p.pl;$('stock-query').placeholder=a[0];$('question').placeholder=a[2];const counterNames={pl:'Np. PlayStation 5 Slim 1 TB',en:'E.g. PlayStation 5 Slim 1 TB',de:'Z. B. PlayStation 5 Slim 1 TB',es:'P. ej. PlayStation 5 Slim 1 TB',zh:'例如 PlayStation 5 Slim 1 TB',fr:'Ex. PlayStation 5 Slim 1 TB',pt:'Ex.: PlayStation 5 Slim 1 TB',ru:'Напр. PlayStation 5 Slim 1 TB',ja:'例：PlayStation 5 Slim 1 TB',it:'Es. PlayStation 5 Slim 1 TB',ar:'مثال: PlayStation 5 Slim 1 TB'};$('counter-name').placeholder=counterNames[currentLanguage]||counterNames.pl;const fx=currentLanguage==='en'?['Base currency or country','Target currency or country']:currentLanguage==='de'?['Basiswährung oder Land','Zielwährung oder Land']:['Waluta lub kraj bazowy','Waluta lub kraj docelowy'];$('currency-base-search').placeholder=fx[0];$('currency-quote-search').placeholder=fx[1];const cp={pl:['Wpisz nazwę państwa, np. Polska','Wpisz nazwę państwa, np. Niemcy'],en:['Type a country, e.g. Poland','Type a country, e.g. Germany'],de:['Land eingeben, z. B. Polen','Land eingeben, z. B. Deutschland'],es:['Escribe un país, p. ej. Polonia','Escribe un país, p. ej. Alemania'],zh:['输入国家，例如波兰','输入国家，例如德国'],fr:['Saisissez un pays, ex. Pologne','Saisissez un pays, ex. Allemagne'],pt:['Digite um país, ex. Polônia','Digite um país, ex. Alemanha'],ru:['Введите страну, например Польша','Введите страну, например Германия'],ja:['国名を入力（例：ポーランド）','国名を入力（例：ドイツ）'],it:['Inserisci un paese, es. Polonia','Inserisci un paese, es. Germania'],ar:['أدخل دولة، مثل بولندا','أدخل دولة، مثل ألمانيا']};const c=cp[currentLanguage]||cp.pl;$('compare-country-a-search').placeholder=c[0];$('compare-country-b-search').placeholder=c[1];}
 let currentLanguage=localStorage.getItem('mai-language')||'pl';
 function tr(text){return (UI_TEXT[text]&&UI_TEXT[text][currentLanguage])||text;}
 function applyLanguage(lang){currentLanguage=LANGUAGE_NAMES[lang]?lang:'pl';localStorage.setItem('mai-language',currentLanguage);$('language-select').value=currentLanguage;if($('language-select-modal'))$('language-select-modal').value=currentLanguage;document.documentElement.lang=currentLanguage;document.documentElement.dir=currentLanguage==='ar'?'rtl':'ltr';
@@ -1294,9 +1405,27 @@ async function loadCountries(){
 function fillCompareCountries(){
  const a=$('compare-country-a'),b=$('compare-country-b');if(!a||!b||!countryRows.length)return;
  const oldA=a.value||country.value||'PL',oldB=b.value||'US';
- [a,b].forEach(sel=>{sel.innerHTML='';countryRows.forEach(item=>{const op=document.createElement('option');op.value=item.code;op.textContent=countryLabel(item)+' ('+item.code+')';sel.appendChild(op);});});
- a.value=countryRows.some(x=>x.code===oldA)?oldA:(countryRows[0]?.code||'');
- b.value=countryRows.some(x=>x.code===oldB)?oldB:(countryRows.find(x=>x.code!==a.value)?.code||a.value);
+ const pairs=[['a',a,oldA],['b',b,oldB]];
+ pairs.forEach(([side,select,oldCode])=>{
+  select.innerHTML='';const list=$('compare-country-'+side+'-options');list.innerHTML='';
+  countryRows.forEach(item=>{const op=document.createElement('option');op.value=item.code;op.textContent=countryLabel(item)+' ('+item.code+')';select.appendChild(op);
+   const suggestion=document.createElement('option');suggestion.value=countryLabel(item);suggestion.label=item.code+' · '+item.name;list.appendChild(suggestion);
+  });
+  select.value=countryRows.some(x=>x.code===oldCode)?oldCode:(countryRows[0]?.code||'');
+  $('compare-country-'+side+'-search').value=countryLabel(countryRows.find(x=>x.code===select.value)||countryRows[0]);
+ });
+}
+function resolveCompareCountry(side){
+ const input=$('compare-country-'+side+'-search'),select=$('compare-country-'+side),raw=input.value.trim().toLocaleLowerCase();
+ if(!raw)return false;
+ const match=countryRows.find(item=>[item.name,countryLabel(item),item.code].some(value=>String(value||'').toLocaleLowerCase()===raw));
+ if(!match){$('comparison-status').textContent=tr('Wybierz państwo z podpowiedzi listy lub wpisz pełną nazwę.');return false;}
+ select.value=match.code;input.value=countryLabel(match);return true;
+}
+function handleCompareCountryInput(side){
+ const input=$('compare-country-'+side+'-search');
+ input.addEventListener('change',()=>{if(resolveCompareCountry(side))loadComparison();});
+ input.addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();if(resolveCompareCountry(side))loadComparison();}});
 }
 const compareMetricSpecs=[
  {group:'Informacje ogólne',key:'population',label:'Populacja',type:'number',direction:'neutral'},
@@ -1328,7 +1457,7 @@ const compareMetricSpecs=[
 function compareMetricValue(data,key){
  if(key==='trade_balance')return data.trade_balance==null?null:{value:data.trade_balance,year:'—'};
  if(key==='personnel_per_1000')return data.personnel_per_1000==null?null:{value:data.personnel_per_1000,year:data.personnel?.year||'—'};
- return data[key]||data.indicators?.[key]||null;
+ return data[key]!==undefined&&data[key]!==null?data[key]:(data.indicators?.[key]??null);
 }
 function formatCompareValue(item,type){
  if(!item||item.value==null)return tr('Brak danych');
@@ -1346,13 +1475,17 @@ function compareWinner(a,b,direction){
  return av>bv?'a-higher':'b-higher';
 }
 function compareStatus(which,winner,direction){
+ // compareWinner() zawsze zwraca wynik względem pierwszej wartości,
+ // czyli kraju aktualnie renderowanego w tej kolumnie. Nie wolno
+ // porównywać tego wyniku z globalnym oznaczeniem kolumny A/B —
+ // powodowało to identyczne etykiety po obu stronach.
  if(winner==='missing')return '';
  if(winner==='tie')return tr('Remis');
  if(direction==='neutral'){
-  if(winner==='a-higher')return which==='a'?tr('Większa wartość'):tr('Mniejsza wartość');
-  if(winner==='b-higher')return which==='b'?tr('Większa wartość'):tr('Mniejsza wartość');
+  if(winner==='a-higher')return tr('Większa wartość');
+  if(winner==='b-higher')return tr('Mniejsza wartość');
  }
- return winner===which?tr('Przewaga'):'';
+ return winner==='a' ? tr('Przewaga') : '';
 }
 function renderComparisonCard(root,data,which,other){
  const card=document.createElement('article');card.className='compare-country panel';
@@ -1384,7 +1517,7 @@ async function loadComparison(){
   const updated={pl:'Porównanie zaktualizowane.',en:'Comparison updated.',de:'Vergleich aktualisiert.',es:'Comparación actualizada.',zh:'比较已更新。',fr:'Comparaison mise à jour.',pt:'Comparação atualizada.',ru:'Сравнение обновлено.',ja:'比較を更新しました。',it:'Confronto aggiornato.',ar:'تم تحديث المقارنة.'};$('comparison-status').textContent=updated[currentLanguage]+' '+tr('Stolica jest pod nazwą każdego państwa i nie jest punktowana.');
  }catch(e){if(token===compareRequestToken)$('comparison-status').textContent=e.message;}
 }
-$('compare-country-a').addEventListener('change',loadComparison);$('compare-country-b').addEventListener('change',loadComparison);
+$('compare-country-a').addEventListener('change',loadComparison);$('compare-country-b').addEventListener('change',loadComparison);handleCompareCountryInput('a');handleCompareCountryInput('b');
 
 let authMode='login';
 function setAuthMode(mode){authMode=mode;$('auth-confirm').classList.toggle('auth-hidden',mode!=='register');$('auth-submit').textContent=mode==='register'?tr('STWÓRZ KONTO'):tr('ZALOGUJ SIĘ');$('auth-error').textContent='';$('auth-password').autocomplete=mode==='register'?'new-password':'current-password';}
@@ -1433,7 +1566,7 @@ function matchCurrency(text){const q=text.trim().toLowerCase();if(!q)return '';c
 async function loadCurrency(){const base=$('currency-base').value,quote=$('currency-quote').value;$('currency-value').textContent='Pobieranie danych…';try{const r=await fetch('/api/currency/history?base='+base+'&quote='+quote);const d=await r.json();if(!r.ok)throw Error(d.error);$('currency-detail').style.display='block';$('currency-value').textContent='1 '+base+' = '+Number(d.rate).toLocaleString(currentLanguage,{maximumFractionDigits:6})+' '+quote+' · '+d.last_updated+' · '+d.source;drawSimpleChart('currency-chart',d.history||[],base+'/'+quote);}catch(e){$('currency-value').textContent=e.message;}}
 $('currency-load').addEventListener('click',loadCurrency);loadCurrencies();
 function renderMoverRows(id,items,field){const root=$(id);root.innerHTML='';(items||[]).forEach(x=>{const row=document.createElement('div');row.className='mover-row';row.style.cursor='pointer';row.title='Otwórz szczegóły i wykres';row.addEventListener('click',()=>{if(id==='stock-gainers'||id==='stock-losers'){searchStocks(x.symbol,true);}else if(x.code){$('currency-base').value='EUR';$('currency-quote').value=x.code;loadCurrency();}});const a=document.createElement('span');a.textContent=(x.symbol||x.code)+' · '+(x.name||'');const b=document.createElement('b');b.textContent=(x.change_pct>0?'+':'')+x.change_pct+'%';row.append(a,b);root.append(row);});if(!items?.length)root.textContent='Brak dostępnych danych.';}
-async function loadMovers(){try{const r=await fetch('/api/markets/movers');const d=await r.json();if(!r.ok)throw Error(d.error);renderMoverRows('fx-gainers',d.gainers);renderMoverRows('fx-losers',d.losers);}catch(e){['fx-gainers','fx-losers'].forEach(id=>$(id).textContent='Dane chwilowo niedostępne.');}try{const r=await fetch('/api/markets/stock-movers');const d=await r.json();if(!r.ok)throw Error(d.error);renderMoverRows('stock-gainers',d.gainers);renderMoverRows('stock-losers',d.losers);document.querySelector('#stock-gainers').parentElement.querySelector('b').textContent='Największe wzrosty · '+(d.period||'ostatnie dane');document.querySelector('#stock-losers').parentElement.querySelector('b').textContent='Największe spadki · '+(d.period||'ostatnie dane');}catch(e){['stock-gainers','stock-losers'].forEach(id=>$(id).textContent='Dane chwilowo niedostępne.');}}
+async function loadMovers(){try{const r=await fetch('/api/markets/movers');const d=await r.json();if(!r.ok)throw Error(d.error);renderMoverRows('fx-gainers',d.gainers);renderMoverRows('fx-losers',d.losers);}catch(e){['fx-gainers','fx-losers'].forEach(id=>$(id).textContent='Dane chwilowo niedostępne.');}try{const r=await fetch('/api/markets/stock-movers');const d=await r.json();if(!r.ok)throw Error(d.error);renderMoverRows('stock-gainers',d.gainers);renderMoverRows('stock-losers',d.losers);document.querySelector('#stock-gainers').parentElement.querySelector('b').textContent='Największe wzrosty · '+(d.period||'ostatnie dane');document.querySelector('#stock-losers').parentElement.querySelector('b').textContent='Największe spadki · '+(d.period||'ostatnie dane');$('stock-movers-updated').textContent=d.market_time||d.updated_at||'czas niedostępny';}catch(e){['stock-gainers','stock-losers'].forEach(id=>$(id).textContent='Dane chwilowo niedostępne.');}}
 loadMovers();
 $('device-mode').value=localStorage.getItem('meai-device')||'auto';function setDevice(){const v=$('device-mode').value;localStorage.setItem('meai-device',v);document.body.dataset.device=v==='auto'?(innerWidth<600?'phone':innerWidth<1000?'tablet':'computer'):v;}$('device-save').addEventListener('click',setDevice);window.addEventListener('resize',()=>{if($('device-mode').value==='auto')setDevice();});setDevice();
 $('avatar-save').addEventListener('click',async()=>{const f=$('avatar-file').files[0];if(!f)return alert('Wybierz plik graficzny.');if(f.size>1500000)return alert('Maksymalny rozmiar zdjęcia to 1,5 MB.');const reader=new FileReader();reader.onload=async()=>{const r=await fetch('/api/profile/avatar',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({data:reader.result})});const d=await r.json();if(!r.ok)alert(d.error||'Błąd zapisu');else $('avatar-preview').src=d.avatar;};reader.readAsDataURL(f);});
@@ -1475,48 +1608,57 @@ async function openStock(item){
 }
 let stockChartGeometry=null;
 function drawStockChart(points){
- const canvas=$('stock-chart'),tooltip=$('stock-tooltip'),rect=canvas.getBoundingClientRect();
- const ratio=window.devicePixelRatio||1,w=Math.max(300,rect.width),h=Math.max(180,rect.height);
+ const canvas=$('stock-chart'),tooltip=$('stock-tooltip');if(!canvas)return;
+ const rect=canvas.getBoundingClientRect(),ratio=Math.max(1,window.devicePixelRatio||1);
+ const w=Math.max(300,rect.width||canvas.parentElement?.clientWidth||700),h=Math.max(200,rect.height||320);
  canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio);
  const ctx=canvas.getContext('2d');ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,w,h);
- ctx.font='10px Manrope';ctx.fillStyle='#91a2ac';
- const valid=points.filter(p=>Number.isFinite(Number(p.close))&&p.date).map(p=>({...p,close:Number(p.close)}));
- if(!valid.length){ctx.fillText('Brak historii do narysowania',12,25);stockChartGeometry=null;tooltip.hidden=true;return;}
- const values=valid.map(p=>p.close),min=Math.min(...values),max=Math.max(...values),range=max-min||1;
- const plot={left:62,right:w-18,top:22,bottom:h-42};
+ const locale=currentLanguage==='zh'?'zh-CN':currentLanguage;
+ ctx.font='10px Manrope, sans-serif';ctx.fillStyle='#91a2ac';
+ const valid=(points||[]).filter(p=>p&&Number.isFinite(Number(p.close))&&p.date).map(p=>({...p,close:Number(p.close)})).sort((a,b)=>String(a.date).localeCompare(String(b.date)));
+ if(!valid.length){ctx.textAlign='left';ctx.fillText(tr('Brak historii do narysowania'),12,25);stockChartGeometry=null;tooltip.hidden=true;return;}
+ const values=valid.map(p=>p.close),rawMin=Math.min(...values),rawMax=Math.max(...values),rawRange=rawMax-rawMin;
+ const pad=rawRange?rawRange*.08:Math.max(Math.abs(rawMax)*.015,.01),min=rawMin-pad,max=rawMax+pad,range=max-min;
+ const plot={left:76,right:w-18,top:24,bottom:h-48};
  const xAt=i=>plot.left+(plot.right-plot.left)*(i/Math.max(1,valid.length-1));
  const yAt=v=>plot.bottom-(v-min)/range*(plot.bottom-plot.top);
- // Siatka i oznaczenia osi Y.
+ ctx.strokeStyle='#263640';ctx.lineWidth=1;
  for(let i=0;i<5;i++){
-  const y=plot.top+(plot.bottom-plot.top)*i/4;
-  const value=max-(max-min)*i/4;
-  ctx.strokeStyle='#263640';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(plot.left,y);ctx.lineTo(plot.right,y);ctx.stroke();
-  ctx.fillStyle='#91a2ac';ctx.textAlign='right';ctx.fillText(value.toLocaleString('pl-PL',{maximumFractionDigits:2}),plot.left-8,y+3);
+  const y=plot.top+(plot.bottom-plot.top)*i/4,value=max-(max-min)*i/4;
+  ctx.beginPath();ctx.moveTo(plot.left,y);ctx.lineTo(plot.right,y);ctx.stroke();
+  ctx.fillStyle='#91a2ac';ctx.textAlign='right';ctx.fillText(value.toLocaleString(locale,{maximumFractionDigits:2}),plot.left-9,y+3);
  }
- // Oś X: daty na początku, w środku i na końcu szeregu.
  const dateIndexes=[0,Math.floor((valid.length-1)/2),valid.length-1].filter((v,i,a)=>a.indexOf(v)===i);
  ctx.textAlign='center';ctx.fillStyle='#91a2ac';
- dateIndexes.forEach(i=>{const d=valid[i].date;const label=d.length>=10?d.slice(8,10)+'.'+d.slice(5,7)+'.'+d.slice(2,4):d;ctx.fillText(label,xAt(i),h-16);});
- // Linia cen.
- ctx.beginPath();valid.forEach((p,i)=>{const x=xAt(i),y=yAt(p.close);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});
- ctx.strokeStyle='#69e0bd';ctx.lineWidth=2;ctx.stroke();
- stockChartGeometry={points:valid,plot,xAt,yAt,w,h};tooltip.hidden=true;
+ dateIndexes.forEach(i=>{const d=String(valid[i].date);const label=d.length>=10?d.slice(8,10)+'.'+d.slice(5,7)+'.'+d.slice(2,4):d;ctx.fillText(label,xAt(i),h-16);});
+ // Delikatne wypełnienie pod linią ułatwia odczyt trendu.
+ const gradient=ctx.createLinearGradient(0,plot.top,0,plot.bottom);gradient.addColorStop(0,'rgba(105,224,189,.20)');gradient.addColorStop(1,'rgba(105,224,189,0)');
+ ctx.beginPath();valid.forEach((point,i)=>{const x=xAt(i),y=yAt(point.close);i?ctx.lineTo(x,y):ctx.moveTo(x,y);});ctx.lineTo(xAt(valid.length-1),plot.bottom);ctx.lineTo(xAt(0),plot.bottom);ctx.closePath();ctx.fillStyle=gradient;ctx.fill();
+ ctx.beginPath();valid.forEach((point,i)=>{const x=xAt(i),y=yAt(point.close);i?ctx.lineTo(x,y):ctx.moveTo(x,y);});
+ ctx.strokeStyle='#69e0bd';ctx.lineWidth=2;ctx.lineJoin='round';ctx.lineCap='round';ctx.stroke();
+ const last=valid[valid.length-1];ctx.beginPath();ctx.arc(xAt(valid.length-1),yAt(last.close),3.5,0,Math.PI*2);ctx.fillStyle='#eaf1f5';ctx.fill();
+ stockChartGeometry={points:valid,plot,xAt,yAt,w,h,min,max};tooltip.hidden=true;
 }
 const stockCanvas=$('stock-chart');
 stockCanvas.addEventListener('mousemove',event=>{
  if(!stockChartGeometry)return;
  const g=stockChartGeometry,rect=stockCanvas.getBoundingClientRect(),x=event.clientX-rect.left;
  if(x<g.plot.left||x>g.plot.right){$('stock-tooltip').hidden=true;return;}
+ drawStockChart(g.points);
  const fraction=(x-g.plot.left)/(g.plot.right-g.plot.left);
  const index=Math.max(0,Math.min(g.points.length-1,Math.round(fraction*(g.points.length-1))));
  const point=g.points[index],px=g.xAt(index),py=g.yAt(point.close),tip=$('stock-tooltip');
- const date=point.date;const price=point.close.toLocaleString('pl-PL',{minimumFractionDigits:2,maximumFractionDigits:4});
- tip.textContent=date+' · '+price+(point.currency?' '+point.currency:'');tip.hidden=false;
- const left=Math.max(4,Math.min(rect.width-190,px+12));const top=Math.max(4,Math.min(rect.height-48,py-42));
+ const locale=currentLanguage==='zh'?'zh-CN':currentLanguage;
+ const price=point.close.toLocaleString(locale,{minimumFractionDigits:2,maximumFractionDigits:4});
+ tip.textContent=point.date+' · '+price+(point.currency?' '+point.currency:'');tip.hidden=false;
+ const left=Math.max(4,Math.min(rect.width-195,px+12));const top=Math.max(4,Math.min(rect.height-48,py-42));
  tip.style.left=left+'px';tip.style.top=top+'px';
+ const ctx=stockCanvas.getContext('2d'),ratio=Math.max(1,window.devicePixelRatio||1);ctx.save();ctx.setTransform(ratio,0,0,ratio,0,0);
+ ctx.strokeStyle='rgba(213,229,233,.55)';ctx.lineWidth=1;ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(px,g.plot.top);ctx.lineTo(px,g.plot.bottom);ctx.moveTo(g.plot.left,py);ctx.lineTo(g.plot.right,py);ctx.stroke();ctx.setLineDash([]);ctx.beginPath();ctx.arc(px,py,4,0,Math.PI*2);ctx.fillStyle='#eaf1f5';ctx.fill();ctx.restore();
 });
 stockCanvas.addEventListener('mouseleave',()=>{$('stock-tooltip').hidden=true;});
 window.addEventListener('resize',()=>{if(activeStockPoints.length)drawStockChart(activeStockPoints);});
+if('ResizeObserver' in window){const stockChartObserver=new ResizeObserver(()=>{if(activeStockPoints.length&&$('stock-detail').style.display!=='none')drawStockChart(activeStockPoints);});stockChartObserver.observe($('stock-chart').parentElement);}
 
 
 // AI Studio: symulacje zapisane w SQLite i historia z możliwością ponownego otwarcia.
@@ -1633,46 +1775,92 @@ def fx_history(base, quote, days=30):
     FX_CACHE[key]=(time.time(),out);return out
 
 
-MARKET_MOVERS_CACHE={}
+MARKET_MOVERS_CACHE = {}
 def stock_movers():
-    """Yahoo public screener: top daily movers, with a transparent fallback basket."""
-    cached=MARKET_MOVERS_CACHE.get("stocks")
-    if cached and time.time()-cached[0]<300:return cached[1]
+    """Ranking z rzeczywistych dziennych zmian rynkowych, niezależny od historii wyszukiwania."""
+    import datetime
+    cached = MARKET_MOVERS_CACHE.get("stocks")
+    if cached and time.time() - cached[0] < 180:
+        return cached[1]
+
+    errors = []
     def screen(screen_id):
-        url="https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved?"+urlencode({"count":20,"scrIds":screen_id})
-        payload=fetch_json(url,timeout=10)
-        result=(payload.get("finance") or {}).get("result") or []
-        quotes=(result[0].get("quotes") or []) if result else []
-        rows=[]
-        for q in quotes:
-            symbol=str(q.get("symbol") or "").strip()
-            change=q.get("regularMarketChangePercent")
-            if symbol and change is not None:
-                rows.append({"symbol":symbol,"name":q.get("shortName") or q.get("longName") or symbol,"change_pct":round(float(change),2),"price":q.get("regularMarketPrice"),"currency":q.get("currency"),"date":q.get("regularMarketTime")})
-        return rows
+        last_error = None
+        for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+            try:
+                url = f"https://{host}/v1/finance/screener/predefined/saved?" + urlencode({"count": 100, "scrIds": screen_id})
+                request = Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36", "Accept": "application/json"})
+                payload = fetch_json_request(request, timeout=14)
+                result = (payload.get("finance") or {}).get("result") or []
+                quotes = (result[0].get("quotes") or []) if result else []
+                rows = []
+                for q in quotes:
+                    symbol = str(q.get("symbol") or "").strip().upper()
+                    change = q.get("regularMarketChangePercent")
+                    price = q.get("regularMarketPrice")
+                    if not symbol or change is None or price is None:
+                        continue
+                    try:
+                        change = float(change)
+                        price = float(price)
+                    except (TypeError, ValueError):
+                        continue
+                    if not (-100 < change < 1000) or price <= 0:
+                        continue
+                    stamp = q.get("regularMarketTime")
+                    rows.append({
+                        "symbol": symbol,
+                        "name": q.get("shortName") or q.get("longName") or symbol,
+                        "change_pct": round(change, 2),
+                        "price": price,
+                        "currency": q.get("currency") or "",
+                        "exchange": q.get("fullExchangeName") or q.get("exchange") or "",
+                        "market_time": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(stamp)) if isinstance(stamp, (int, float)) and stamp > 0 else None,
+                        "market_state": q.get("marketState") or "",
+                    })
+                # Usuwamy ewentualne duplikaty i sortujemy po faktycznej dziennej zmianie procentowej.
+                deduped = {row["symbol"]: row for row in rows}
+                return list(deduped.values())
+            except Exception as exc:
+                last_error = exc
+        if last_error:
+            raise last_error
+        return []
+
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            fg=pool.submit(screen,"day_gainers");fl=pool.submit(screen,"day_losers")
-            gainers=fg.result(timeout=12);losers=fl.result(timeout=12)
-        if gainers or losers:
-            result={"gainers":gainers[:10],"losers":losers[:10],"period":"zmiana dzienna","source":"Yahoo Finance public screener"}
-            MARKET_MOVERS_CACHE["stocks"]=(time.time(),result);return result
-    except Exception:
-        pass
-    symbols=["AAPL","MSFT","NVDA","AMZN","GOOGL","META","TSLA","AVGO","JPM","LLY","WMT","ORCL","NFLX","AMD","COST","SAP","TM","BABA","NVO","ASML","ADBE","CRM","CSCO","QCOM","INTC","IBM","UBER","SHOP","PLTR","COIN","BAC","GS","V","MA","KO","PEP","MCD","DIS","NKE","TMO","UNH","XOM","CVX","PFE","MRK","CAT","BA","GE","HON","SHEL","BP","TTE","NESN.SW","NOVO-B.CO","MC.PA","OR.PA","DTE.DE","SIE.DE","VOW3.DE","AIR.PA","SAN.MC","ITX.MC","ENEL.MI","ISP.MI","7203.T","6758.T","9984.T","005930.KS","000660.KS","0700.HK","9988.HK","1211.HK","RIO.L","AZN.L","HSBA.L","BP.L","PKN.WA","CDR.WA","PZU.WA"]
-    def one(sym):
-        try:
-            url=f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?"+urlencode({"range":"5d","interval":"1d"})
-            payload=fetch_json(url,timeout=7);item=payload["chart"]["result"][0];closes=[x for x in item["indicators"]["quote"][0]["close"] if x is not None]
-            if len(closes)<2:return None
-            pct=(closes[-1]/closes[-2]-1)*100
-            return {"symbol":sym,"name":(item.get("meta") or {}).get("longName",sym),"change_pct":round(pct,2)}
-        except Exception:return None
-    with ThreadPoolExecutor(max_workers=10) as pool: rows=[x for x in pool.map(one,symbols) if x]
-    rows.sort(key=lambda x:x["change_pct"])
-    positive=[x for x in rows if x["change_pct"]>0];negative=[x for x in rows if x["change_pct"]<0]
-    result={"gainers":sorted(positive,key=lambda x:x["change_pct"],reverse=True)[:10],"losers":sorted(negative,key=lambda x:x["change_pct"])[:10],"period":"zmiana między dwiema ostatnimi dostępnymi sesjami","source":"Yahoo Finance chart API — rozszerzony koszyk międzynarodowych spółek (nie pełny rynek)"}
-    MARKET_MOVERS_CACHE["stocks"]=(time.time(),result);return result
+            fg = pool.submit(screen, "day_gainers")
+            fl = pool.submit(screen, "day_losers")
+            try:
+                gainers = fg.result(timeout=32)
+            except Exception as exc:
+                gainers = []
+                errors.append("day_gainers: " + str(exc)[:120])
+            try:
+                losers = fl.result(timeout=32)
+            except Exception as exc:
+                losers = []
+                errors.append("day_losers: " + str(exc)[:120])
+        gainers = sorted((x for x in gainers if x["change_pct"] > 0), key=lambda x: x["change_pct"], reverse=True)[:20]
+        losers = sorted((x for x in losers if x["change_pct"] < 0), key=lambda x: x["change_pct"])[:20]
+        if not gainers and not losers:
+            raise RuntimeError("Dostawca nie zwrócił aktualnego rankingu dziennych zmian.")
+        observed = sorted({x.get("market_time") for x in gainers + losers if x.get("market_time")})
+        result = {
+            "gainers": gainers,
+            "losers": losers,
+            "period": "rzeczywista zmiana dzienna — ranking rynku USA",
+            "source": "Yahoo Finance — publiczny ranking day_gainers / day_losers",
+            "market_time": observed[-1] if observed else None,
+            "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "note": "Ranking jest liczony z faktycznej dziennej zmiany kursu względem poprzedniego zamknięcia, a nie z historii wyszukiwania. Obejmuje rynek USA; dane mogą być opóźnione i zależą od dostępności publicznego źródła.",
+        }
+        MARKET_MOVERS_CACHE["stocks"] = (time.time(), result)
+        return result
+    except Exception as exc:
+        # Nie pokazujemy starego koszyka ani zmian policzonych z ostatnich wyszukiwań.
+        raise RuntimeError("Nie udało się pobrać rzeczywistego rankingu zmian rynkowych. Spróbuj ponownie później. Szczegóły: " + str(exc)[:180])
+
 
 def currency_movers():
     cached=MARKET_MOVERS_CACHE.get("currencies")
