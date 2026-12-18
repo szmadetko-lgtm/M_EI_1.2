@@ -51,3 +51,7 @@ Dane giełdowe i walutowe mogą być opóźnione, niekompletne lub niedostępne 
 W Render ustaw Build Command: `pip install -r requirements.txt` oraz Start Command: `python app.py`. Aplikacja używa własnego serwera HTTP w `app.py` (nie jest aplikacją WSGI/Flask dla `gunicorn app:app`).
 
 Plik `render.yaml` zachowuje dotychczasową konfigurację usługi. Aby wdrożyć aktualizację, podmień pliki w repozytorium GitHub i pozwól Render wykonać wdrożenie. Nie mam dostępu do Twojego konta GitHub ani Render, więc nie wdrażam zmian bezpośrednio.
+
+## Personel wojskowy
+
+Profil państwa i porównanie państw pokazują publiczny wskaźnik personelu w czynnej służbie wraz z rokiem i źródłem. Aplikacja korzysta z szeregu World Bank/IISS, a gdy dostępna jest nowsza obserwacja — z Our World in Data / Correlates of War. Definicje tych zbiorów nie są identyczne: World Bank/IISS uwzględnia także kwalifikowane formacje paramilitarne, a Correlates of War opisuje regularne jednostki wojskowe. Oba wskaźniki wykluczają rezerwy. Dane o rezerwach nie są dodawane jako jedna liczba, ponieważ brak jednolitej, porównywalnej serii dla wszystkich państw.
