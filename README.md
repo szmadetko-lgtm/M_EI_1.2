@@ -26,11 +26,13 @@ Następnie otwórz `http://localhost:8000`.
 - **Asystent M&E-AI:** wyszukiwanie internetowe dla pytań o aktualne informacje oraz kalkulator. To asystent oparty na istniejących regułach i źródłach danych, nie podłączony do płatnego modelu językowego.
 - **Języki:** polski, angielski, niemiecki, hiszpański, chiński, francuski, portugalski, rosyjski, japoński, włoski i arabski. Wybór znajduje się w zakładce Ustawienia oraz w okienku pod ikoną koła zębatego.
 
-## Logowanie i przechowywanie historii
+## Logowanie i trwałe przechowywanie kont
 
-Logowanie działa przez własną nazwę użytkownika i hasło. Aplikacja nie używa Google OAuth, Gmail ani Google Fonts. Symulacje zapisują się w bazie SQLite po stronie serwera, a dodatkowa kopia historii jest przechowywana w pamięci lokalnej przeglądarki tego użytkownika.
+Logowanie działa przez własną nazwę użytkownika i hasło. Hasła są zapisywane jako skróty PBKDF2, nie jako zwykły tekst. Aplikacja obsługuje SQLite lokalnie oraz PostgreSQL po ustawieniu zmiennej środowiskowej `DATABASE_URL`.
 
-**Ważne dla Render Free:** darmowe usługi Render mają efemeryczny system plików. Plik SQLite (a więc konta i historia serwerowa) może zostać utracony po ponownym uruchomieniu, uśpieniu lub wdrożeniu. Historia symulacji ma kopię w localStorage, ale działa ona tylko w tej samej przeglądarce i może zniknąć po wyczyszczeniu jej danych. Trwałe przechowywanie po stronie serwera wymaga zewnętrznej bazy danych lub usługi z trwałym dyskiem. Szczegóły: `https://render.com/docs/free`.
+**Ważne dla Render Free:** lokalny plik SQLite nie jest trwały na darmowym hostingu Render i może zniknąć po restarcie lub wdrożeniu. Aby konta, sesje, zdjęcia profilu, historia wyszukiwania i symulacje nie były czyszczone, trzeba podłączyć zewnętrzną bazę PostgreSQL (można użyć bezpłatnego planu dostawcy PostgreSQL, np. Neon) i ustawić w Render → Environment zmienną `DATABASE_URL` na connection string tej bazy. Po zapisaniu zmiennej wykonaj ponowne wdrożenie. Nie umieszczaj connection stringa w kodzie ani w publicznym repozytorium.
+
+Po podłączeniu PostgreSQL nowe konta i dane będą przechowywane poza efemerycznym dyskiem aplikacji. Plik `render.yaml` deklaruje zmienną `DATABASE_URL` jako sekret do uzupełnienia w ustawieniach Render. Konta, które zostały już wcześniej skasowane przez hosting, nie mogą zostać odtworzone z samego pliku ZIP; stare konto będzie działało tylko wtedy, gdy jego rekord nadal istnieje w bazie, którą podłączysz. Jeśli `DATABASE_URL` nie jest ustawione na Render, aplikacja wypisze ostrzeżenie i użyje lokalnego SQLite, który nie zapewnia trwałości.
 
 ## Źródła i ograniczenia
 
@@ -48,10 +50,10 @@ Dane giełdowe i walutowe mogą być opóźnione, niekompletne lub niedostępne 
 
 ## Wdrożenie
 
-W Render ustaw Build Command: `pip install -r requirements.txt` oraz Start Command: `python app.py`. Aplikacja używa własnego serwera HTTP w `app.py` (nie jest aplikacją WSGI/Flask dla `gunicorn app:app`).
+W Render ustaw Build Command: `pip install -r requirements.txt` oraz Start Command: `python app.py`. Aplikacja używa własnego serwera HTTP w `app.py` (nie jest aplikacją WSGI/Flask dla `gunicorn app:app`). Jeśli chcesz zachować konta na Render, przed wdrożeniem ustaw `DATABASE_URL` z zewnętrznej bazy PostgreSQL.
 
 Plik `render.yaml` zachowuje dotychczasową konfigurację usługi. Aby wdrożyć aktualizację, podmień pliki w repozytorium GitHub i pozwól Render wykonać wdrożenie. Nie mam dostępu do Twojego konta GitHub ani Render, więc nie wdrażam zmian bezpośrednio.
 
 ## Personel wojskowy
 
-Profil państwa i porównanie państw pokazują publiczny wskaźnik personelu w czynnej służbie wraz z rokiem i źródłem. Aplikacja korzysta z szeregu World Bank/IISS, a gdy dostępna jest nowsza obserwacja — z Our World in Data / Correlates of War. Definicje tych zbiorów nie są identyczne: World Bank/IISS uwzględnia także kwalifikowane formacje paramilitarne, a Correlates of War opisuje regularne jednostki wojskowe. Oba wskaźniki wykluczają rezerwy. Dane o rezerwach nie są dodawane jako jedna liczba, ponieważ brak jednolitej, porównywalnej serii dla wszystkich państw.
+Profil państwa i porównanie państw pokazują publiczny wskaźnik personelu w czynnej służbie wraz z rokiem i źródłem. Aplikacja sprawdza kolejno serię World Bank/IISS, Our World in Data / Correlates of War oraz dodatkowy eksport Our World in Data / IISS, wybierając najnowszą dostępną obserwację. Definicje tych zbiorów nie są identyczne: World Bank/IISS uwzględnia także kwalifikowane formacje paramilitarne, a Correlates of War opisuje regularne jednostki wojskowe. Oba wskaźniki wykluczają rezerwy. Dane o rezerwach nie są dodawane jako jedna liczba, ponieważ brak jednolitej, porównywalnej serii dla wszystkich państw.

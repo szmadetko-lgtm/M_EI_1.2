@@ -255,14 +255,21 @@ def country_data(code):
     # ale w odpowiedzi zapisujemy, z którego zbioru pochodzi liczba.
     personnel_source = "World Bank / IISS"
     if country.get("iso3"):
-        try:
-            fallback = owid_latest("military-personnel", country["iso3"], ("military personnel",))
-            current = raw.get("personnel")
-            if fallback and (not current or int(fallback["year"]) > int(current["year"])):
-                raw["personnel"] = fallback
-                personnel_source = "Our World in Data / Correlates of War"
-        except Exception:
-            pass
+        current = raw.get("personnel")
+        # OWID udostępnia dwie różne, jawnie opisane serie. Najpierw próbujemy
+        # COW (regularne siły), a następnie serię IISS/World Bank.
+        for slug, hint, source_name in (
+            ("military-personnel", ("military personnel",), "Our World in Data / Correlates of War"),
+            ("armed-forces-personnel", ("armed forces personnel",), "Our World in Data / IISS via World Bank"),
+        ):
+            try:
+                fallback = owid_latest(slug, country["iso3"], hint)
+                if fallback and (not current or int(fallback["year"]) > int(current["year"])):
+                    current = fallback
+                    raw["personnel"] = fallback
+                    personnel_source = source_name
+            except Exception:
+                continue
 
     population = raw["population"]["value"] if raw.get("population") else None
     personnel = raw["personnel"]["value"] if raw.get("personnel") else None
@@ -310,7 +317,22 @@ def country_data(code):
 
 # --- Konta, sesje i historia (SQLite) ---
 DB_PATH = os.environ.get("MAI_DB_PATH", "mai.sqlite3")
-SESSION_DAYS = 30
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+DB_IS_POSTGRES = bool(DATABASE_URL)
+if DB_IS_POSTGRES:
+    try:
+        import psycopg
+        from psycopg.rows import dict_row
+        from psycopg import IntegrityError as PostgresIntegrityError
+        from psycopg import Error as PostgresError
+    except ImportError as exc:
+        raise RuntimeError("DATABASE_URL jest ustawione, ale brakuje pakietu psycopg. Zainstaluj requirements.txt.") from exc
+    DB_ERRORS = (sqlite3.Error, PostgresError)
+    DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError, PostgresIntegrityError)
+else:
+    DB_ERRORS = (sqlite3.Error,)
+    DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError,)
+SESSION_DAYS = 365
 # Bezpłatne źródła publiczne; nie wymagają kluczy API.
 SEC_TICKERS_CACHE = None
 SEC_TICKERS_CACHE_AT = 0
@@ -324,7 +346,55 @@ WEB_SEARCH_CACHE = {}
 OWID_DATA_CACHE = {}
 
 
+class DatabaseCursor:
+    """Mały adapter wspólny dla SQLite i PostgreSQL."""
+    def __init__(self, cursor, lastrowid=None):
+        self._cursor = cursor
+        self.lastrowid = lastrowid
+
+    def fetchone(self):
+        return self._cursor.fetchone()
+
+    def fetchall(self):
+        return self._cursor.fetchall()
+
+
+class PostgresConnection:
+    def __init__(self, connection):
+        self.connection = connection
+
+    def execute(self, sql, params=()):
+        # Kod aplikacji używa składni placeholderów SQLite (?); psycopg używa %s.
+        sql = sql.replace("?", "%s")
+        if " COLLATE NOCASE" in sql:
+            sql = sql.replace("username=%s COLLATE NOCASE", "LOWER(username)=LOWER(%s)")
+        wants_id = sql.lstrip().upper().startswith("INSERT INTO SIMULATIONS(") and " RETURNING " not in sql.upper()
+        if wants_id:
+            sql += " RETURNING id"
+        cur = self.connection.execute(sql, params)
+        lastrowid = None
+        if wants_id:
+            row = cur.fetchone()
+            lastrowid = row["id"] if row else None
+        return DatabaseCursor(cur, lastrowid)
+
+    def executescript(self, script):
+        for statement in script.split(";"):
+            statement = statement.strip()
+            if statement:
+                self.execute(statement)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.connection.__exit__(exc_type, exc, tb)
+
+
 def db_connect():
+    if DB_IS_POSTGRES:
+        connection = psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=15)
+        return PostgresConnection(connection)
     folder = os.path.dirname(os.path.abspath(DB_PATH))
     os.makedirs(folder, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=15)
@@ -334,44 +404,78 @@ def db_connect():
 
 def init_db():
     with db_connect() as conn:
-        conn.executescript("""
-        CREATE TABLE IF NOT EXISTS users (
-            username TEXT PRIMARY KEY COLLATE NOCASE,
-            salt TEXT NOT NULL,
-            password_hash TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            avatar_data TEXT
-        );
-        CREATE TABLE IF NOT EXISTS sessions (
-            token_hash TEXT PRIMARY KEY,
-            username TEXT NOT NULL,
-            expires_at INTEGER NOT NULL,
-            FOREIGN KEY(username) REFERENCES users(username) ON DELETE CASCADE
-        );
-        CREATE TABLE IF NOT EXISTS search_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT NOT NULL,
-            category TEXT NOT NULL,
-            query TEXT NOT NULL,
-            created_at INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_history_user ON search_history(username, id DESC);
-        CREATE TABLE IF NOT EXISTS simulations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT NOT NULL,
-            sim_type TEXT NOT NULL,
-            title TEXT NOT NULL,
-            parameters_json TEXT NOT NULL,
-            result_json TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            FOREIGN KEY(username) REFERENCES users(username) ON DELETE CASCADE
-        );
-        CREATE INDEX IF NOT EXISTS idx_simulations_user ON simulations(username, id DESC);
-        """)
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
-        for name, kind in (("avatar_data", "TEXT"),):
-            if name not in columns:
-                conn.execute(f"ALTER TABLE users ADD COLUMN {name} {kind}")
+        if DB_IS_POSTGRES:
+            conn.executescript("""
+            CREATE TABLE IF NOT EXISTS users (
+                username TEXT PRIMARY KEY,
+                salt TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                created_at BIGINT NOT NULL,
+                avatar_data TEXT
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username));
+            CREATE TABLE IF NOT EXISTS sessions (
+                token_hash TEXT PRIMARY KEY,
+                username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
+                expires_at BIGINT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS search_history (
+                id BIGSERIAL PRIMARY KEY,
+                username TEXT NOT NULL,
+                category TEXT NOT NULL,
+                query TEXT NOT NULL,
+                created_at BIGINT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_history_user ON search_history(username, id DESC);
+            CREATE TABLE IF NOT EXISTS simulations (
+                id BIGSERIAL PRIMARY KEY,
+                username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
+                sim_type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                parameters_json TEXT NOT NULL,
+                result_json TEXT NOT NULL,
+                created_at BIGINT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_simulations_user ON simulations(username, id DESC);
+            """)
+        else:
+            conn.executescript("""
+            CREATE TABLE IF NOT EXISTS users (
+                username TEXT PRIMARY KEY COLLATE NOCASE,
+                salt TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                avatar_data TEXT
+            );
+            CREATE TABLE IF NOT EXISTS sessions (
+                token_hash TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                FOREIGN KEY(username) REFERENCES users(username) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS search_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL,
+                category TEXT NOT NULL,
+                query TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_history_user ON search_history(username, id DESC);
+            CREATE TABLE IF NOT EXISTS simulations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL,
+                sim_type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                parameters_json TEXT NOT NULL,
+                result_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY(username) REFERENCES users(username) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_simulations_user ON simulations(username, id DESC);
+            """)
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+            if "avatar_data" not in columns:
+                conn.execute("ALTER TABLE users ADD COLUMN avatar_data TEXT")
 
 
 def password_digest(password, salt_hex):
@@ -399,7 +503,7 @@ def current_user(handler):
         with db_connect() as conn:
             row = conn.execute("SELECT username FROM sessions WHERE token_hash=? AND expires_at>?", (token_hash, int(time.time()))).fetchone()
             return row["username"] if row else None
-    except (sqlite3.Error, ValueError):
+    except (*DB_ERRORS, ValueError):
         return None
 
 
@@ -1085,6 +1189,8 @@ def fetch_json_request(request, timeout=12):
 
 
 init_db()
+if os.environ.get("RENDER") and not DB_IS_POSTGRES:
+    print("OSTRZEŻENIE: Render bez DATABASE_URL używa lokalnego SQLite. Konta mogą zniknąć po restarcie lub wdrożeniu. Skonfiguruj trwałą bazę PostgreSQL.")
 
 
 PAGE = r'''<!DOCTYPE html>
@@ -1565,7 +1671,7 @@ async function loadCountry(){
   $('gdp').textContent=data.gdp?money(data.gdp.value):'Brak danych';$('gdp-year').textContent=data.gdp?tr('Rok:')+' '+data.gdp.year:tr('Brak danych');
   $('defense').textContent=data.defense_share?Number(data.defense_share.value).toFixed(2)+'%':'Brak danych';$('defense-year').textContent=data.defense_share?tr('Rok:')+' '+data.defense_share.year+' · '+(data.defense_share_source||'public source'):tr('Brak obserwacji w źródle');
   $('personnel-label').textContent=tr('Personel w czynnej służbie');
-  $('personnel').textContent=data.personnel?fmt(data.personnel.value):'Brak danych';$('personnel-year').textContent=data.personnel?tr('Rok:')+' '+data.personnel.year+' · '+(data.personnel_source||'public source'):tr('Brak obserwacji w źródle');
+  $('personnel').textContent=data.personnel?fmt(data.personnel.value):'Brak danych';$('personnel-year').textContent=data.personnel?tr('Rok:')+' '+data.personnel.year+' · '+(data.personnel_source||'public source'):tr('Brak danych w dostępnych źródłach');
   $('personnel-definition').textContent=data.personnel_scope==='active_regular'?tr('Regularne siły zbrojne; rezerwy nie są wliczane.'):data.personnel_scope==='active_with_paramilitary'?tr('Czynne siły i kwalifikowane formacje paramilitarne; rezerwy nie są wliczane.'):tr('Brak porównywalnej obserwacji.');
   $('military-spending').textContent=data.reported_spending!=null?money(data.reported_spending):'Brak danych';
   $('military-spending-year').textContent=data.military_expenditure?tr('Rok:')+' '+data.military_expenditure.year+' · '+(data.military_expenditure_source||'public source'):tr('Brak obserwacji w źródle');
@@ -2069,10 +2175,10 @@ class MilitaryAIHandler(BaseHTTPRequestHandler):
                         username = row["username"]
                 create_session(self, username)
                 json_response(self, {"user": username})
-            except sqlite3.IntegrityError:
+            except DB_INTEGRITY_ERRORS:
                 json_response(self, {"error": "Ta nazwa użytkownika jest już zajęta."}, 409)
-            except sqlite3.Error:
-                json_response(self, {"error": "Błąd bazy danych. Sprawdź konfigurację pamięci trwałej."}, 500)
+            except DB_ERRORS:
+                json_response(self, {"error": "Błąd bazy danych. Sprawdź konfigurację DATABASE_URL i bazy PostgreSQL."}, 500)
             return
         if path == "/api/simulations":
             user=require_user(self)
