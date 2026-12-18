@@ -216,6 +216,19 @@ def country_data(code):
         pairs = list(pool.map(lambda pair: (pair[0], latest_value(code, pair[1])), INDICATORS.items()))
     raw = dict(pairs)
 
+    # Populacja: gdy World Bank nie zwróci obserwacji, użyj niezależnego
+    # zbioru Our World in Data opartego m.in. na ONZ World Population Prospects.
+    # Dzięki temu pole populacji nie pozostaje puste tylko dlatego, że
+    # pojedynczy wskaźnik World Bank jest chwilowo niedostępny.
+    if not raw.get("population") and country.get("iso3"):
+        try:
+            population_fallback = owid_latest("population", country["iso3"], ("population",))
+            if population_fallback:
+                population_fallback["source"] = "Our World in Data / ONZ"
+                raw["population"] = population_fallback
+        except Exception:
+            pass
+
     # Wydatki: World Bank/SIPRI, a gdy API WB nie odpowie — otwarty eksport OWID/SIPRI.
     spending_source = "World Bank / SIPRI"
     if not raw.get("military_expenditure") and country.get("iso3"):
@@ -1536,7 +1549,7 @@ async function loadCountry(){
  $('country-title').textContent=country.options[country.selectedIndex]?.text||'';
  try{
   const response=await fetch('/api/country/'+country.value),data=await response.json();if(!response.ok)throw Error('country');
-  $('population').textContent=data.population?fmt(data.population.value):'Brak danych';$('population-year').textContent=data.population?tr('Rok:')+' '+data.population.year:tr('Brak danych');
+  $('population').textContent=data.population?fmt(data.population.value):'Brak danych';$('population-year').textContent=data.population?tr('Rok:')+' '+data.population.year+(data.population.source?' · '+data.population.source:''):tr('Brak danych');
   $('gdp').textContent=data.gdp?money(data.gdp.value):'Brak danych';$('gdp-year').textContent=data.gdp?tr('Rok:')+' '+data.gdp.year:tr('Brak danych');
   $('defense').textContent=data.defense_share?Number(data.defense_share.value).toFixed(2)+'%':'Brak danych';$('defense-year').textContent=data.defense_share?tr('Rok:')+' '+data.defense_share.year+' · '+(data.defense_share_source||'public source'):tr('Brak obserwacji w źródle');
   $('personnel').textContent=data.personnel?fmt(data.personnel.value):'Brak danych';$('personnel-year').textContent=data.personnel?tr('Rok:')+' '+data.personnel.year+' · '+(data.personnel_source||'public source'):tr('Brak obserwacji w źródle');
