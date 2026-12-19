@@ -88,6 +88,9 @@ ECONOMY_LABELS = {
 COUNTRY_LIST_CACHE = None
 COUNTRY_LIST_CACHE_AT = 0
 COUNTRY_DATA_CACHE = {}
+INDICATOR_VALUE_CACHE = {}
+INDICATOR_FETCH_ERRORS = {}
+DATA_POOL = ThreadPoolExecutor(max_workers=6)
 
 
 def fetch_json(url, timeout=12):
@@ -100,14 +103,14 @@ def fetch_json(url, timeout=12):
 
 
 def get_countries():
-    """Pobiera państwa i gospodarki z World Bank, bez wierszy zbiorczych."""
+    """Pobiera listę państw. Przy awarii API zachowuje ostatnią dobrą listę."""
     global COUNTRY_LIST_CACHE, COUNTRY_LIST_CACHE_AT
     if COUNTRY_LIST_CACHE is not None and time.time() - COUNTRY_LIST_CACHE_AT < 3600:
         return COUNTRY_LIST_CACHE
 
     url = "https://api.worldbank.org/v2/country?" + urlencode({"format": "json", "per_page": 400})
     try:
-        payload = fetch_json(url)
+        payload = fetch_json(url, timeout=18)
         rows = payload[1] if isinstance(payload, list) and len(payload) > 1 and payload[1] else []
         countries = []
         for item in rows:
@@ -129,28 +132,56 @@ def get_countries():
     except (URLError, HTTPError, TimeoutError, ValueError, TypeError, OSError):
         pass
 
-    # Nie pokazujemy krótkiej, niepełnej listy jako „wszystkich państw”.
-    return []
+    # W razie krótkiej awarii nie usuwamy listy, która wcześniej działała.
+    return COUNTRY_LIST_CACHE or []
 
 
 def latest_value(country_code, indicator):
-    """Zwraca najnowszą niepustą obserwację z API World Bank."""
+    """Zwraca najnowszą obserwację, ponawia błędy sieci i zachowuje ostatni dobry wynik."""
+    key = (country_code.upper(), indicator)
+    now = time.time()
+    cached = INDICATOR_VALUE_CACHE.get(key)
+    if cached is not None:
+        # Potwierdzony brak obserwacji też jest buforowany, aby nie pytać
+        # API bez końca o wskaźniki, których dla danego kraju nie publikuje.
+        cache_ttl = 6 * 3600 if cached[1] is not None else 12 * 3600
+        if now - cached[0] < cache_ttl:
+            return cached[1]
+
     base = f"https://api.worldbank.org/v2/country/{country_code}/indicator/{indicator}?"
-    attempts = [
-        base + urlencode({"format": "json", "mrnev": 1, "per_page": 5}),
+    urls = [
+        base + urlencode({"format": "json", "mrnev": 1, "per_page": 100}),
         base + urlencode({"format": "json", "per_page": 1000}),
     ]
-    for url in attempts:
+    last_error = None
+    for attempt in range(2):
         try:
-            payload = fetch_json(url, timeout=12)
+            # Najpierw lekka odpowiedź z najnowszymi niepustymi obserwacjami.
+            payload = fetch_json(urls[0], timeout=12)
             rows = payload[1] if isinstance(payload, list) and len(payload) > 1 and payload[1] else []
             available = [row for row in rows if row.get("value") is not None]
+            if not available:
+                payload = fetch_json(urls[1], timeout=12)
+                rows = payload[1] if isinstance(payload, list) and len(payload) > 1 and payload[1] else []
+                available = [row for row in rows if row.get("value") is not None]
             if available:
                 row = max(available, key=lambda item: int(item.get("date") or 0))
-                return {"value": row["value"], "year": row.get("date", ""), "source": "World Bank"}
-        except (URLError, HTTPError, TimeoutError, ValueError, TypeError, OSError):
-            continue
-    return None
+                result = {"value": row["value"], "year": row.get("date", ""), "source": "World Bank"}
+                INDICATOR_VALUE_CACHE[key] = (time.time(), result)
+                INDICATOR_FETCH_ERRORS.pop(key, None)
+                return result
+            # Prawidłowa odpowiedź bez obserwacji to brak danych, nie błąd sieci.
+            INDICATOR_FETCH_ERRORS.pop(key, None)
+            INDICATOR_VALUE_CACHE[key] = (time.time(), None)
+            return None
+        except (URLError, HTTPError, TimeoutError, ValueError, TypeError, OSError) as exc:
+            last_error = exc
+            if attempt < 1:
+                time.sleep(0.3)
+
+    INDICATOR_FETCH_ERRORS[key] = str(last_error or "API unavailable")
+    # Stara, wcześniej potwierdzona wartość jest lepsza niż puste pole.
+    return cached[1] if cached else None
 
 
 def owid_latest(slug, iso3, metric_hint):
@@ -203,8 +234,13 @@ def owid_latest(slug, iso3, metric_hint):
 def country_data(code):
     code = code.upper()
     cached = COUNTRY_DATA_CACHE.get(code)
-    if cached and time.time() - cached[0] < 900:
-        return cached[1]
+    if cached:
+        cached_age = time.time() - cached[0]
+        # Pełne odpowiedzi można trzymać dłużej; odpowiedzi z błędami sieci
+        # są odświeżane szybciej, aby brakujące pola same się uzupełniły.
+        cache_ttl = 600 if cached[1].get("data_quality", {}).get("fetch_errors") else 21600
+        if cached_age < cache_ttl:
+            return cached[1]
 
     country = next((item for item in get_countries() if item["code"] == code), None)
     if country is None:
@@ -212,8 +248,9 @@ def country_data(code):
 
     # Wskaźniki pobieramy równolegle. Poprzednia wersja odpytując API
     # sekwencyjnie potrafiła długo czekać i kończyć się pustym ekranem.
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        pairs = list(pool.map(lambda pair: (pair[0], latest_value(code, pair[1])), INDICATORS.items()))
+    # Jeden współdzielony, ograniczony pulą workerów executor zapobiega
+    # lawinie równoległych zapytań, gdy użytkownik porównuje dwa państwa.
+    pairs = list(DATA_POOL.map(lambda pair: (pair[0], latest_value(code, pair[1])), INDICATORS.items()))
     raw = dict(pairs)
 
     # Populacja: gdy World Bank nie zwróci obserwacji, użyj niezależnego
@@ -255,21 +292,14 @@ def country_data(code):
     # ale w odpowiedzi zapisujemy, z którego zbioru pochodzi liczba.
     personnel_source = "World Bank / IISS"
     if country.get("iso3"):
-        current = raw.get("personnel")
-        # OWID udostępnia dwie różne, jawnie opisane serie. Najpierw próbujemy
-        # COW (regularne siły), a następnie serię IISS/World Bank.
-        for slug, hint, source_name in (
-            ("military-personnel", ("military personnel",), "Our World in Data / Correlates of War"),
-            ("armed-forces-personnel", ("armed forces personnel",), "Our World in Data / IISS via World Bank"),
-        ):
-            try:
-                fallback = owid_latest(slug, country["iso3"], hint)
-                if fallback and (not current or int(fallback["year"]) > int(current["year"])):
-                    current = fallback
-                    raw["personnel"] = fallback
-                    personnel_source = source_name
-            except Exception:
-                continue
+        try:
+            fallback = owid_latest("military-personnel", country["iso3"], ("military personnel",))
+            current = raw.get("personnel")
+            if fallback and (not current or int(fallback["year"]) > int(current["year"])):
+                raw["personnel"] = fallback
+                personnel_source = "Our World in Data / Correlates of War"
+        except Exception:
+            pass
 
     population = raw["population"]["value"] if raw.get("population") else None
     personnel = raw["personnel"]["value"] if raw.get("personnel") else None
@@ -311,28 +341,23 @@ def country_data(code):
         "source": "World Bank — World Development Indicators",
         "source_url": "https://data.worldbank.org/",
     }
+    available_count = sum(1 for key in INDICATORS if raw.get(key) is not None)
+    fetch_errors = [key for key in INDICATORS if (code, INDICATORS[key]) in INDICATOR_FETCH_ERRORS]
+    result["data_quality"] = {
+        "available": available_count,
+        "total": len(INDICATORS),
+        "missing": [key for key in INDICATORS if raw.get(key) is None],
+        "fetch_errors": fetch_errors,
+        "partial": available_count < len(INDICATORS),
+        "fetched_at": int(time.time()),
+    }
     COUNTRY_DATA_CACHE[code] = (time.time(), result)
     return result
 
 
 # --- Konta, sesje i historia (SQLite) ---
 DB_PATH = os.environ.get("MAI_DB_PATH", "mai.sqlite3")
-DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
-DB_IS_POSTGRES = bool(DATABASE_URL)
-if DB_IS_POSTGRES:
-    try:
-        import psycopg
-        from psycopg.rows import dict_row
-        from psycopg import IntegrityError as PostgresIntegrityError
-        from psycopg import Error as PostgresError
-    except ImportError as exc:
-        raise RuntimeError("DATABASE_URL jest ustawione, ale brakuje pakietu psycopg. Zainstaluj requirements.txt.") from exc
-    DB_ERRORS = (sqlite3.Error, PostgresError)
-    DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError, PostgresIntegrityError)
-else:
-    DB_ERRORS = (sqlite3.Error,)
-    DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError,)
-SESSION_DAYS = 365
+SESSION_DAYS = 30
 # Bezpłatne źródła publiczne; nie wymagają kluczy API.
 SEC_TICKERS_CACHE = None
 SEC_TICKERS_CACHE_AT = 0
@@ -346,55 +371,7 @@ WEB_SEARCH_CACHE = {}
 OWID_DATA_CACHE = {}
 
 
-class DatabaseCursor:
-    """Mały adapter wspólny dla SQLite i PostgreSQL."""
-    def __init__(self, cursor, lastrowid=None):
-        self._cursor = cursor
-        self.lastrowid = lastrowid
-
-    def fetchone(self):
-        return self._cursor.fetchone()
-
-    def fetchall(self):
-        return self._cursor.fetchall()
-
-
-class PostgresConnection:
-    def __init__(self, connection):
-        self.connection = connection
-
-    def execute(self, sql, params=()):
-        # Kod aplikacji używa składni placeholderów SQLite (?); psycopg używa %s.
-        sql = sql.replace("?", "%s")
-        if " COLLATE NOCASE" in sql:
-            sql = sql.replace("username=%s COLLATE NOCASE", "LOWER(username)=LOWER(%s)")
-        wants_id = sql.lstrip().upper().startswith("INSERT INTO SIMULATIONS(") and " RETURNING " not in sql.upper()
-        if wants_id:
-            sql += " RETURNING id"
-        cur = self.connection.execute(sql, params)
-        lastrowid = None
-        if wants_id:
-            row = cur.fetchone()
-            lastrowid = row["id"] if row else None
-        return DatabaseCursor(cur, lastrowid)
-
-    def executescript(self, script):
-        for statement in script.split(";"):
-            statement = statement.strip()
-            if statement:
-                self.execute(statement)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        self.connection.__exit__(exc_type, exc, tb)
-
-
 def db_connect():
-    if DB_IS_POSTGRES:
-        connection = psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=15)
-        return PostgresConnection(connection)
     folder = os.path.dirname(os.path.abspath(DB_PATH))
     os.makedirs(folder, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=15)
@@ -404,78 +381,44 @@ def db_connect():
 
 def init_db():
     with db_connect() as conn:
-        if DB_IS_POSTGRES:
-            conn.executescript("""
-            CREATE TABLE IF NOT EXISTS users (
-                username TEXT PRIMARY KEY,
-                salt TEXT NOT NULL,
-                password_hash TEXT NOT NULL,
-                created_at BIGINT NOT NULL,
-                avatar_data TEXT
-            );
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username));
-            CREATE TABLE IF NOT EXISTS sessions (
-                token_hash TEXT PRIMARY KEY,
-                username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
-                expires_at BIGINT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS search_history (
-                id BIGSERIAL PRIMARY KEY,
-                username TEXT NOT NULL,
-                category TEXT NOT NULL,
-                query TEXT NOT NULL,
-                created_at BIGINT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_history_user ON search_history(username, id DESC);
-            CREATE TABLE IF NOT EXISTS simulations (
-                id BIGSERIAL PRIMARY KEY,
-                username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
-                sim_type TEXT NOT NULL,
-                title TEXT NOT NULL,
-                parameters_json TEXT NOT NULL,
-                result_json TEXT NOT NULL,
-                created_at BIGINT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_simulations_user ON simulations(username, id DESC);
-            """)
-        else:
-            conn.executescript("""
-            CREATE TABLE IF NOT EXISTS users (
-                username TEXT PRIMARY KEY COLLATE NOCASE,
-                salt TEXT NOT NULL,
-                password_hash TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                avatar_data TEXT
-            );
-            CREATE TABLE IF NOT EXISTS sessions (
-                token_hash TEXT PRIMARY KEY,
-                username TEXT NOT NULL,
-                expires_at INTEGER NOT NULL,
-                FOREIGN KEY(username) REFERENCES users(username) ON DELETE CASCADE
-            );
-            CREATE TABLE IF NOT EXISTS search_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL,
-                category TEXT NOT NULL,
-                query TEXT NOT NULL,
-                created_at INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_history_user ON search_history(username, id DESC);
-            CREATE TABLE IF NOT EXISTS simulations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL,
-                sim_type TEXT NOT NULL,
-                title TEXT NOT NULL,
-                parameters_json TEXT NOT NULL,
-                result_json TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                FOREIGN KEY(username) REFERENCES users(username) ON DELETE CASCADE
-            );
-            CREATE INDEX IF NOT EXISTS idx_simulations_user ON simulations(username, id DESC);
-            """)
-            columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
-            if "avatar_data" not in columns:
-                conn.execute("ALTER TABLE users ADD COLUMN avatar_data TEXT")
+        conn.executescript("""
+        CREATE TABLE IF NOT EXISTS users (
+            username TEXT PRIMARY KEY COLLATE NOCASE,
+            salt TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            avatar_data TEXT
+        );
+        CREATE TABLE IF NOT EXISTS sessions (
+            token_hash TEXT PRIMARY KEY,
+            username TEXT NOT NULL,
+            expires_at INTEGER NOT NULL,
+            FOREIGN KEY(username) REFERENCES users(username) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS search_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL,
+            category TEXT NOT NULL,
+            query TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_history_user ON search_history(username, id DESC);
+        CREATE TABLE IF NOT EXISTS simulations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL,
+            sim_type TEXT NOT NULL,
+            title TEXT NOT NULL,
+            parameters_json TEXT NOT NULL,
+            result_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY(username) REFERENCES users(username) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_simulations_user ON simulations(username, id DESC);
+        """)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+        for name, kind in (("avatar_data", "TEXT"),):
+            if name not in columns:
+                conn.execute(f"ALTER TABLE users ADD COLUMN {name} {kind}")
 
 
 def password_digest(password, salt_hex):
@@ -503,7 +446,7 @@ def current_user(handler):
         with db_connect() as conn:
             row = conn.execute("SELECT username FROM sessions WHERE token_hash=? AND expires_at>?", (token_hash, int(time.time()))).fetchone()
             return row["username"] if row else None
-    except (*DB_ERRORS, ValueError):
+    except (sqlite3.Error, ValueError):
         return None
 
 
@@ -1189,8 +1132,6 @@ def fetch_json_request(request, timeout=12):
 
 
 init_db()
-if os.environ.get("RENDER") and not DB_IS_POSTGRES:
-    print("OSTRZEŻENIE: Render bez DATABASE_URL używa lokalnego SQLite. Konta mogą zniknąć po restarcie lub wdrożeniu. Skonfiguruj trwałą bazę PostgreSQL.")
 
 
 PAGE = r'''<!DOCTYPE html>
@@ -1254,7 +1195,7 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 <main id="top"><header class="topbar"><div class="top-title"><button type="button" class="gear-button" id="open-settings" title="Ustawienia profilu" aria-label="Ustawienia profilu">⚙</button><div><div class="eyebrow">MILITARY AND ECONOMY INFORMATIONS</div><div id="profile-label" class="muted">Nie zalogowano</div></div></div><div class="top-actions"><button type="button" id="logout-button">WYLOGUJ</button><div class="status">● INTERFEJS GOTOWY</div></div></header>
 <div class="page-view active" data-view="dashboard"><section class="hero"><div><div class="eyebrow">GLOBAL COUNTRY EXPLORER</div><h1 style="font-size:clamp(28px,4vw,48px);margin:10px 0 16px">Military &amp; Economy Intelligence</h1><h2>Analizuj państwa.<br><em>Odkrywaj dane.</em></h2><p>Publiczne dane o ludności, gospodarce, wydatkach wojskowych, personelu i ogólnych instytucjach obronnych.</p></div><div class="hero-mark">M&<span>◈</span>E-AI</div></section>
 </div>
-<div class="page-view" data-view="country"><section class="selector panel"><div><div class="eyebrow">OBSZAR ANALIZY</div><h3>Wybierz państwo</h3><span class="muted" id="country-count">Wczytywanie listy państw...</span></div><div class="country-controls"><select id="country"><option value="PL">Polska</option></select><div class="country-autocomplete"><input id="country-search" type="search" autocomplete="off" placeholder="Wpisz nazwę kraju…" aria-label="Wyszukaj kraj"><div id="country-suggestions" class="country-suggestions" hidden></div></div></div></section><section id="overview"><div class="section-head"><div><div class="eyebrow">PUBLIC DATA OVERVIEW</div><h3 id="country-title">Polska</h3></div><span class="live">● WORLD BANK</span></div>
+<div class="page-view" data-view="country"><section class="selector panel"><div><div class="eyebrow">OBSZAR ANALIZY</div><h3>Wybierz państwo</h3><span class="muted" id="country-count">Wczytywanie listy państw...</span></div><div class="country-controls"><select id="country"><option value="PL">Polska</option></select><div class="country-autocomplete"><input id="country-search" type="search" autocomplete="off" placeholder="Wpisz nazwę kraju…" aria-label="Wyszukaj kraj"><div id="country-suggestions" class="country-suggestions" hidden></div></div></div></section><section id="overview"><div class="section-head"><div><div class="eyebrow">PUBLIC DATA OVERVIEW</div><h3 id="country-title">Polska</h3><span class="muted" id="country-data-status">Wczytywanie danych…</span><button id="country-refresh" type="button" style="margin-top:7px">ODŚWIEŻ DANE</button></div><span class="live">● WORLD BANK</span></div>
 <div class="stats">
 <article class="stat panel"><span class="stat-icon">◎</span><small>POPULACJA</small><strong id="population">—</strong><span class="muted" id="population-year">Ładowanie</span></article>
 <article class="stat panel"><span class="stat-icon">$</span><small>PKB (USD)</small><strong id="gdp">—</strong><span class="muted" id="gdp-year">Ładowanie</span></article>
@@ -1274,7 +1215,7 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
  <label><span>Pierwsze państwo</span><input id="compare-country-a-search" type="text" list="compare-country-a-options" autocomplete="off" placeholder="Wpisz nazwę państwa, np. Polska"><datalist id="compare-country-a-options"></datalist><select id="compare-country-a" aria-hidden="true" tabindex="-1" style="display:none"></select></label>
  <label><span>Drugie państwo</span><input id="compare-country-b-search" type="text" list="compare-country-b-options" autocomplete="off" placeholder="Wpisz nazwę państwa, np. Niemcy"><datalist id="compare-country-b-options"></datalist><select id="compare-country-b" aria-hidden="true" tabindex="-1" style="display:none"></select></label>
 </div>
-<div id="comparison-status" class="muted" style="margin:12px 0">Wybierz dwa państwa, aby rozpocząć porównanie.</div>
+<div id="comparison-status" class="muted" style="margin:12px 0">Wybierz dwa państwa, aby rozpocząć porównanie.</div><button id="comparison-refresh" type="button">ODŚWIEŻ DANE OBU PAŃSTW</button>
 <div id="comparison-columns" class="comparison-columns"></div>
 </section></div>
 <div class="page-view" data-view="markets"><section class="panel" id="markets" style="padding:22px;margin-top:24px">
@@ -1638,17 +1579,17 @@ function renderComparisonCard(root,data,which,other){
  root.appendChild(card);
 }
 let compareRequestToken=0;
-async function loadComparison(){
+async function loadComparison(forceRefresh=false){
  const a=$('compare-country-a')?.value,b=$('compare-country-b')?.value;if(!a||!b)return;
- const token=++compareRequestToken;$('comparison-status').textContent=currentLanguage==='en'?'Loading country data…':'Pobieranie danych obu państw…';$('comparison-columns').innerHTML='';
+ const token=++compareRequestToken;$('comparison-status').textContent=currentLanguage==='en'?'Refreshing country data…':'Odświeżanie danych obu państw…';
  try{
-  const [ra,rb]=await Promise.all([fetch('/api/country/'+encodeURIComponent(a)),fetch('/api/country/'+encodeURIComponent(b))]);
+  const suffix=forceRefresh?'?refresh=1':'';const [ra,rb]=await Promise.all([fetch('/api/country/'+encodeURIComponent(a)+suffix),fetch('/api/country/'+encodeURIComponent(b)+suffix)]);
   const [da,db]=await Promise.all([ra.json(),rb.json()]);if(!ra.ok||!rb.ok)throw Error(da.error||db.error||'Nie udało się pobrać danych państw.');if(token!==compareRequestToken)return;
-  const root=$('comparison-columns');renderComparisonCard(root,da,'a',db);renderComparisonCard(root,db,'b',da);
-  const updated={pl:'Porównanie zaktualizowane.',en:'Comparison updated.',de:'Vergleich aktualisiert.',es:'Comparación actualizada.',zh:'比较已更新。',fr:'Comparaison mise à jour.',pt:'Comparação atualizada.',ru:'Сравнение обновлено.',ja:'比較を更新しました。',it:'Confronto aggiornato.',ar:'تم تحديث المقارنة.'};$('comparison-status').textContent=updated[currentLanguage]+' '+tr('Stolica jest pod nazwą każdego państwa i nie jest punktowana.');
+  const root=$('comparison-columns');root.innerHTML='';renderComparisonCard(root,da,'a',db);renderComparisonCard(root,db,'b',da);
+  const updated={pl:'Porównanie zaktualizowane.',en:'Comparison updated.',de:'Vergleich aktualisiert.',es:'Comparación actualizada.',zh:'比较已更新。',fr:'Comparaison mise à jour.',pt:'Comparação atualizada.',ru:'Сравнение обновлено.',ja:'比較を更新しました。',it:'Confronto aggiornato.',ar:'تم تحديث المقارنة.'};const qa=da.data_quality||{},qb=db.data_quality||{};const quality=currentLanguage==='en'?` Data availability: ${qa.available??'—'}/${qa.total??'—'} and ${qb.available??'—'}/${qb.total??'—'} indicators.`:` Dostępność: ${qa.available??'—'}/${qa.total??'—'} i ${qb.available??'—'}/${qb.total??'—'} wskaźników.`;$('comparison-status').textContent=updated[currentLanguage]+quality+' '+tr('Stolica jest pod nazwą każdego państwa i nie jest punktowana.');
  }catch(e){if(token===compareRequestToken)$('comparison-status').textContent=e.message;}
 }
-$('compare-country-a').addEventListener('change',loadComparison);$('compare-country-b').addEventListener('change',loadComparison);handleCompareCountryInput('a');handleCompareCountryInput('b');
+$('compare-country-a').addEventListener('change',loadComparison);$('compare-country-b').addEventListener('change',loadComparison);$('comparison-refresh').addEventListener('click',()=>loadComparison(true));handleCompareCountryInput('a');handleCompareCountryInput('b');
 
 let authMode='login';
 function setAuthMode(mode){authMode=mode;$('auth-confirm').classList.toggle('auth-hidden',mode!=='register');$('auth-submit').textContent=mode==='register'?tr('STWÓRZ KONTO'):tr('ZALOGUJ SIĘ');$('auth-error').textContent='';$('auth-password').autocomplete=mode==='register'?'new-password':'current-password';}
@@ -1661,17 +1602,19 @@ const counterPhoto=$('counter-photo');let counterOcrText='';
 counterPhoto.addEventListener('change',async()=>{const f=counterPhoto.files[0];counterOcrText='';if(!f){$('counter-preview').hidden=true;return;}if(f.size>1500000){alert('Maksymalny rozmiar zdjęcia to 1,5 MB.');counterPhoto.value='';return;}const reader=new FileReader();reader.onload=async()=>{$('counter-preview').src=reader.result;$('counter-preview').hidden=false;$('counter-ocr-status').textContent='Odczytuję tekst ze zdjęcia…';try{if(!window.Tesseract)throw Error('Biblioteka OCR jest niedostępna.');const result=await Tesseract.recognize(reader.result,'eng+pol');counterOcrText=(result.data.text||'').replace(/\s+/g,' ').trim().slice(0,900);$('counter-ocr-status').textContent=counterOcrText?'Odczytany tekst: '+counterOcrText:'Nie znaleziono czytelnego tekstu. Wpisz nazwę ręcznie.';if(!$('counter-name').value.trim()&&counterOcrText){$('counter-name').value=counterOcrText.split(/[,;|]/)[0].slice(0,180);}}catch(e){$('counter-ocr-status').textContent='OCR niedostępny: '+e.message+' Wpisz nazwę ręcznie.';}};reader.readAsDataURL(f);});
 $('counter-estimate').addEventListener('click',async()=>{let name=$('counter-name').value.trim(),condition=$('counter-condition').value,notes=$('counter-notes').value.trim(),file=counterPhoto.files[0];if(name.length<3&&counterOcrText.length>=3){name=counterOcrText.slice(0,180);$('counter-name').value=name;}if(name.length<3){alert('Wpisz nazwę lub model przedmiotu.');return;}const out=$('counter-result');out.textContent='Wyszukiwanie porównywalnych ofert z wielu serwisów…';$('counter-estimate').disabled=true;try{let photo='';if(file){photo=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(file);});}const combinedNotes=[notes,counterOcrText?'Tekst odczytany ze zdjęcia (OCR): '+counterOcrText:''].filter(Boolean).join(' | ');const r=await fetch('/api/counter/estimate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,condition,notes:combinedNotes,photo,language:currentLanguage})});const d=await r.json();if(!r.ok)throw Error(d.error||'Nie udało się przygotować wyceny.');out.textContent=d.answer;}catch(e){out.textContent=e.message;}finally{$('counter-estimate').disabled=false;}});
 
+$('country-refresh').addEventListener('click',()=>loadCountry(true));
 checkSession();
-async function loadCountry(){
+async function loadCountry(forceRefresh=false){
  if(!country.value)return;
  $('country-title').textContent=country.options[country.selectedIndex]?.text||'';
  try{
-  const response=await fetch('/api/country/'+country.value),data=await response.json();if(!response.ok)throw Error('country');
+  const response=await fetch('/api/country/'+country.value+(forceRefresh?'?refresh=1':'')),data=await response.json();if(!response.ok)throw Error(data.error||'country');
+  const quality=data.data_quality||{};const qText=currentLanguage==='en'?`Data loaded: ${quality.available??'—'}/${quality.total??'—'} indicators.`:`Pobrano: ${quality.available??'—'}/${quality.total??'—'} wskaźników.`;$('country-data-status').textContent=qText+(quality.fetch_errors?.length?(currentLanguage==='en'?' Some sources timed out; cached values are used where available.':' Część źródeł nie odpowiedziała; wykorzystano ostatnie dostępne wartości.'):'');
   $('population').textContent=data.population?fmt(data.population.value):'Brak danych';$('population-year').textContent=data.population?tr('Rok:')+' '+data.population.year+(data.population.source?' · '+data.population.source:''):tr('Brak danych');
   $('gdp').textContent=data.gdp?money(data.gdp.value):'Brak danych';$('gdp-year').textContent=data.gdp?tr('Rok:')+' '+data.gdp.year:tr('Brak danych');
   $('defense').textContent=data.defense_share?Number(data.defense_share.value).toFixed(2)+'%':'Brak danych';$('defense-year').textContent=data.defense_share?tr('Rok:')+' '+data.defense_share.year+' · '+(data.defense_share_source||'public source'):tr('Brak obserwacji w źródle');
   $('personnel-label').textContent=tr('Personel w czynnej służbie');
-  $('personnel').textContent=data.personnel?fmt(data.personnel.value):'Brak danych';$('personnel-year').textContent=data.personnel?tr('Rok:')+' '+data.personnel.year+' · '+(data.personnel_source||'public source'):tr('Brak danych w dostępnych źródłach');
+  $('personnel').textContent=data.personnel?fmt(data.personnel.value):'Brak danych';$('personnel-year').textContent=data.personnel?tr('Rok:')+' '+data.personnel.year+' · '+(data.personnel_source||'public source'):tr('Brak obserwacji w źródle');
   $('personnel-definition').textContent=data.personnel_scope==='active_regular'?tr('Regularne siły zbrojne; rezerwy nie są wliczane.'):data.personnel_scope==='active_with_paramilitary'?tr('Czynne siły i kwalifikowane formacje paramilitarne; rezerwy nie są wliczane.'):tr('Brak porównywalnej obserwacji.');
   $('military-spending').textContent=data.reported_spending!=null?money(data.reported_spending):'Brak danych';
   $('military-spending-year').textContent=data.military_expenditure?tr('Rok:')+' '+data.military_expenditure.year+' · '+(data.military_expenditure_source||'public source'):tr('Brak obserwacji w źródle');
@@ -1680,7 +1623,7 @@ async function loadCountry(){
   $('land-area').textContent=data.land_area?fmt(data.land_area.value):'Brak danych';$('land-area-year').textContent=data.land_area?tr('Rok:')+' '+data.land_area.year:tr('Brak danych');
   
   renderEconomy(data);
- }catch(error){['population','gdp','defense','personnel','military-spending','personnel-ratio','capital','region','income-level','land-area'].forEach(id=>$(id).textContent=tr('Niedostępne'));$('population-year').textContent=tr('Sprawdź połączenie');}
+ }catch(error){$('country-data-status').textContent=(error.message||tr('Nie udało się pobrać danych. Spróbuj ponownie.'))+' · '+tr('Poprzednio wyświetlone wartości pozostają widoczne.');}
 }
 country.addEventListener('change',()=>{$('country-search').value=country.options[country.selectedIndex]?.text||'';loadCountry();loadCatalog();});
 $('chatform').addEventListener('submit',async event=>{event.preventDefault();const message=$('question').value.trim();if(!message)return;$('question').value='';await askAssistant(message);});
@@ -2072,6 +2015,11 @@ class MilitaryAIHandler(BaseHTTPRequestHandler):
             return
         if parsed.path.startswith("/api/country/"):
             code = parsed.path.rsplit("/", 1)[-1].upper()
+            if params.get("refresh", ["0"])[0] == "1":
+                COUNTRY_DATA_CACHE.pop(code, None)
+                for indicator in INDICATORS.values():
+                    INDICATOR_VALUE_CACHE.pop((code, indicator), None)
+                    INDICATOR_FETCH_ERRORS.pop((code, indicator), None)
             data = country_data(code)
             if data is None:
                 json_response(self, {"error": "Nieznane państwo"}, 404)
@@ -2175,10 +2123,10 @@ class MilitaryAIHandler(BaseHTTPRequestHandler):
                         username = row["username"]
                 create_session(self, username)
                 json_response(self, {"user": username})
-            except DB_INTEGRITY_ERRORS:
+            except sqlite3.IntegrityError:
                 json_response(self, {"error": "Ta nazwa użytkownika jest już zajęta."}, 409)
-            except DB_ERRORS:
-                json_response(self, {"error": "Błąd bazy danych. Sprawdź konfigurację DATABASE_URL i bazy PostgreSQL."}, 500)
+            except sqlite3.Error:
+                json_response(self, {"error": "Błąd bazy danych. Sprawdź konfigurację pamięci trwałej."}, 500)
             return
         if path == "/api/simulations":
             user=require_user(self)

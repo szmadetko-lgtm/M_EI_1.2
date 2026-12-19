@@ -1,2 +1,1 @@
-# PostgreSQL is used when DATABASE_URL is configured (persistent account storage on hosting).
-psycopg[binary]>=3.2,<4
+# M&E-AI: free public data sources; no Google OAuth, Gmail or paid API dependencies.

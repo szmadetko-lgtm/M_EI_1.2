@@ -5,6 +5,3 @@ services:
     plan: free
     buildCommand: "pip install -r requirements.txt"
     startCommand: "python app.py"
-    envVars:
-      - key: DATABASE_URL
-        sync: false
