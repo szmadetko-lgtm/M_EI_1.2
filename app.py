@@ -90,7 +90,7 @@ COUNTRY_LIST_CACHE_AT = 0
 COUNTRY_DATA_CACHE = {}
 INDICATOR_VALUE_CACHE = {}
 INDICATOR_FETCH_ERRORS = {}
-DATA_POOL = ThreadPoolExecutor(max_workers=6)
+DATA_POOL = ThreadPoolExecutor(max_workers=12)
 
 
 def fetch_json(url, timeout=12):
@@ -230,6 +230,48 @@ def owid_latest(slug, iso3, metric_hint):
     return latest.get(iso3)
 
 
+def owid_value_for_year(slug, iso3, year, metric_hint=("population",)):
+    """Zwraca wartość kraju dla wskazanego roku z pełnego szeregu OWID; wynik buforuje."""
+    cache_key = (slug, iso3, str(year))
+    cached = OWID_YEAR_CACHE.get(cache_key)
+    if cached and time.time() - cached[0] < 12 * 3600:
+        return cached[1]
+    url = f"https://ourworldindata.org/grapher/{slug}.csv?v=1&csvType=full&useColumnShortNames=false"
+    request = Request(url, headers={"User-Agent": "Military and Economy Informations public-data app/1.0", "Accept": "text/csv,text/plain,*/*"})
+    with urlopen(request, timeout=14) as response:
+        content = response.read().decode("utf-8-sig", errors="replace")
+    reader = csv.DictReader(io.StringIO(content))
+    fields = reader.fieldnames or []
+    code_field = next((f for f in fields if f.casefold() == "code"), None)
+    year_field = next((f for f in fields if f.casefold() == "year"), None)
+    hints = [h.casefold() for h in metric_hint]
+    value_field = next((f for f in fields if all(h in f.casefold() for h in hints)), None)
+    if not value_field:
+        candidates = [f for f in fields if f not in ("Entity", code_field, year_field)]
+        value_field = candidates[0] if len(candidates) == 1 else None
+    if not code_field or not year_field or not value_field:
+        raise ValueError(f"Nieoczekiwany format danych OWID: {slug}")
+    wanted = str(year)
+    found = []
+    for row in reader:
+        if (row.get(code_field) or "").upper() != iso3.upper():
+            continue
+        try:
+            y = int(float(row.get(year_field) or ""))
+            value = float(row.get(value_field) or "")
+        except (ValueError, TypeError):
+            continue
+        found.append((y, value))
+    exact = next((value for y, value in found if str(y) == wanted), None)
+    if exact is None and found:
+        nearest_year, nearest_value = min(found, key=lambda pair: abs(pair[0] - int(year)))
+        if abs(nearest_year - int(year)) <= 2:
+            exact = nearest_value
+            wanted = str(nearest_year)
+    result = {"value": exact, "year": wanted, "source": "Our World in Data / ONZ"} if exact is not None else None
+    OWID_YEAR_CACHE[cache_key] = (time.time(), result)
+    return result
+
 
 def country_data(code):
     code = code.upper()
@@ -292,14 +334,18 @@ def country_data(code):
     # ale w odpowiedzi zapisujemy, z którego zbioru pochodzi liczba.
     personnel_source = "World Bank / IISS"
     if country.get("iso3"):
-        try:
-            fallback = owid_latest("military-personnel", country["iso3"], ("military personnel",))
-            current = raw.get("personnel")
-            if fallback and (not current or int(fallback["year"]) > int(current["year"])):
-                raw["personnel"] = fallback
-                personnel_source = "Our World in Data / Correlates of War"
-        except Exception:
-            pass
+        # Najpierw nowsza seria Correlates of War, a następnie alternatywny
+        # eksport tej samej serii IISS dostępny przez OWID.
+        for personnel_slug, source_name in (("military-personnel", "Our World in Data / Correlates of War"),
+                                             ("armed-forces-personnel", "Our World in Data / IISS")):
+            try:
+                fallback = owid_latest(personnel_slug, country["iso3"], ("personnel",))
+                current = raw.get("personnel")
+                if fallback and (not current or int(fallback["year"]) > int(current["year"])):
+                    raw["personnel"] = fallback
+                    personnel_source = source_name
+            except Exception:
+                continue
 
     population = raw["population"]["value"] if raw.get("population") else None
     personnel = raw["personnel"]["value"] if raw.get("personnel") else None
@@ -310,8 +356,19 @@ def country_data(code):
         "active_regular" if personnel_source == "Our World in Data / Correlates of War"
         else "active_with_paramilitary"
     ) if raw.get("personnel") else None
-    same_year = bool(raw.get("population") and raw.get("personnel") and raw["population"].get("year") == raw["personnel"].get("year"))
-    personnel_per_1000 = personnel / population * 1000 if personnel is not None and population and same_year else None
+    # Wskaźnik jest orientacyjny: gdy lata populacji i personelu są różne,
+    # najpierw próbujemy pobrać ludność z tego samego roku co personel.
+    ratio_population = raw.get("population")
+    if personnel is not None and country.get("iso3") and raw.get("personnel", {}).get("year"):
+        try:
+            aligned_population = owid_value_for_year("population", country["iso3"], raw["personnel"]["year"], ("population",))
+            if aligned_population and aligned_population.get("value"):
+                ratio_population = aligned_population
+        except Exception:
+            pass
+    ratio_population_value = ratio_population.get("value") if ratio_population else None
+    personnel_per_1000 = personnel / ratio_population_value * 1000 if personnel is not None and ratio_population_value else None
+    personnel_ratio_note = (f"Personel: {raw['personnel']['year']} · ludność: {ratio_population.get('year', 'najnowszy dostępny rok')}" if personnel_per_1000 is not None else "Brak obu wartości potrzebnych do obliczenia wskaźnika.")
     exports = raw["exports"]["value"] if raw.get("exports") else None
     imports = raw["imports"]["value"] if raw.get("imports") else None
     trade_balance = exports - imports if exports is not None and imports is not None else None
@@ -336,6 +393,7 @@ def country_data(code):
         "defense_share_source": defense_share_source,
         "land_area": raw.get("land_area"),
         "personnel_per_1000": personnel_per_1000,
+        "personnel_ratio_note": personnel_ratio_note,
         "reported_spending": raw.get("military_expenditure")["value"] if raw.get("military_expenditure") else None,
         "trade_balance": trade_balance,
         "source": "World Bank — World Development Indicators",
@@ -355,71 +413,126 @@ def country_data(code):
     return result
 
 
-# --- Konta, sesje i historia (SQLite) ---
+# --- Konta, sesje i historia (PostgreSQL/Neon lub SQLite lokalnie) ---
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 DB_PATH = os.environ.get("MAI_DB_PATH", "mai.sqlite3")
 SESSION_DAYS = 30
-# Bezpłatne źródła publiczne; nie wymagają kluczy API.
-SEC_TICKERS_CACHE = None
-SEC_TICKERS_CACHE_AT = 0
-EXCHANGE_TICKERS_CACHE = None
-EXCHANGE_TICKERS_CACHE_AT = 0
-GLOBAL_TICKERS_CACHE = None
-GLOBAL_TICKERS_CACHE_AT = 0
-STOCK_SEARCH_CACHE = {}
-STOCK_CHART_CACHE = {}
-WEB_SEARCH_CACHE = {}
-OWID_DATA_CACHE = {}
+
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+    from psycopg.errors import IntegrityError as PgIntegrityError
+    PG_AVAILABLE = True
+except ImportError:
+    psycopg = None
+    dict_row = None
+    PgIntegrityError = Exception
+    PG_AVAILABLE = False
+
+DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError, PgIntegrityError) if PG_AVAILABLE else (sqlite3.IntegrityError,)
+DB_ERRORS = (sqlite3.Error, psycopg.Error) if PG_AVAILABLE else (sqlite3.Error,)
+
+class DatabaseConnection:
+    """Mały adapter wspólny dla sqlite3 i psycopg; obsługuje dotychczasowe zapytania."""
+    def __init__(self, raw, postgres=False):
+        self.raw = raw
+        self.postgres = postgres
+    def __enter__(self):
+        return self
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None:
+                self.raw.commit()
+            else:
+                self.raw.rollback()
+        finally:
+            self.raw.close()
+        return False
+    def execute(self, sql, params=()):
+        if self.postgres:
+            sql = sql.replace("?", "%s")
+        return self.raw.execute(sql, params)
+    def executescript(self, script):
+        if self.postgres:
+            for statement in script.split(";"):
+                if statement.strip():
+                    self.raw.execute(statement)
+        else:
+            self.raw.executescript(script)
 
 
 def db_connect():
+    if DATABASE_URL:
+        if not PG_AVAILABLE:
+            raise RuntimeError("DATABASE_URL jest ustawione, ale brakuje pakietu psycopg. Wdróż requirements.txt ponownie.")
+        url = DATABASE_URL
+        if url.startswith("postgres://"):
+            url = "postgresql://" + url[len("postgres://"):]
+        if "sslmode=" not in url:
+            url += ("&" if "?" in url else "?") + "sslmode=require"
+        raw = psycopg.connect(url, connect_timeout=10, row_factory=dict_row)
+        return DatabaseConnection(raw, postgres=True)
     folder = os.path.dirname(os.path.abspath(DB_PATH))
     os.makedirs(folder, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=15)
-    conn.row_factory = sqlite3.Row
-    return conn
+    raw = sqlite3.connect(DB_PATH, timeout=15)
+    raw.row_factory = sqlite3.Row
+    return DatabaseConnection(raw, postgres=False)
 
 
 def init_db():
     with db_connect() as conn:
-        conn.executescript("""
-        CREATE TABLE IF NOT EXISTS users (
-            username TEXT PRIMARY KEY COLLATE NOCASE,
-            salt TEXT NOT NULL,
-            password_hash TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            avatar_data TEXT
-        );
-        CREATE TABLE IF NOT EXISTS sessions (
-            token_hash TEXT PRIMARY KEY,
-            username TEXT NOT NULL,
-            expires_at INTEGER NOT NULL,
-            FOREIGN KEY(username) REFERENCES users(username) ON DELETE CASCADE
-        );
-        CREATE TABLE IF NOT EXISTS search_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT NOT NULL,
-            category TEXT NOT NULL,
-            query TEXT NOT NULL,
-            created_at INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_history_user ON search_history(username, id DESC);
-        CREATE TABLE IF NOT EXISTS simulations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT NOT NULL,
-            sim_type TEXT NOT NULL,
-            title TEXT NOT NULL,
-            parameters_json TEXT NOT NULL,
-            result_json TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            FOREIGN KEY(username) REFERENCES users(username) ON DELETE CASCADE
-        );
-        CREATE INDEX IF NOT EXISTS idx_simulations_user ON simulations(username, id DESC);
-        """)
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
-        for name, kind in (("avatar_data", "TEXT"),):
-            if name not in columns:
-                conn.execute(f"ALTER TABLE users ADD COLUMN {name} {kind}")
-
+        if DATABASE_URL:
+            conn.executescript("""
+            CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, salt TEXT NOT NULL, password_hash TEXT NOT NULL, created_at BIGINT NOT NULL, avatar_data TEXT);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users (lower(username));
+            CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE, expires_at BIGINT NOT NULL);
+            CREATE TABLE IF NOT EXISTS search_history (id BIGSERIAL PRIMARY KEY, username TEXT NOT NULL, category TEXT NOT NULL, query TEXT NOT NULL, created_at BIGINT NOT NULL);
+            CREATE INDEX IF NOT EXISTS idx_history_user ON search_history(username, id DESC);
+            CREATE TABLE IF NOT EXISTS simulations (id BIGSERIAL PRIMARY KEY, username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE, sim_type TEXT NOT NULL, title TEXT NOT NULL, parameters_json TEXT NOT NULL, result_json TEXT NOT NULL, created_at BIGINT NOT NULL);
+            CREATE INDEX IF NOT EXISTS idx_simulations_user ON simulations(username, id DESC);
+            """)
+            # Jednorazowy import ze starego SQLite, jeśli jego plik nadal jest dostępny.
+            # Importujemy tylko do pustej bazy Neon, żeby nie nadpisywać nowych kont.
+            pg_users = conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"]
+            if not pg_users and os.path.isfile(DB_PATH):
+                try:
+                    old = sqlite3.connect(DB_PATH)
+                    old.row_factory = sqlite3.Row
+                    tables = {r[0] for r in old.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    if "users" in tables:
+                        user_columns = {r[1] for r in old.execute("PRAGMA table_info(users)")}
+                        avatar_expr = "avatar_data" if "avatar_data" in user_columns else "NULL AS avatar_data"
+                        for row in old.execute(f"SELECT username,salt,password_hash,created_at,{avatar_expr} FROM users"):
+                            conn.execute("INSERT INTO users(username,salt,password_hash,created_at,avatar_data) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING", tuple(row))
+                    if "sessions" in tables:
+                        for row in old.execute("SELECT token_hash,username,expires_at FROM sessions"):
+                            conn.execute("INSERT INTO sessions(token_hash,username,expires_at) VALUES(?,?,?) ON CONFLICT DO NOTHING", tuple(row))
+                    if "search_history" in tables:
+                        for row in old.execute("SELECT id,username,category,query,created_at FROM search_history"):
+                            conn.execute("INSERT INTO search_history(id,username,category,query,created_at) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING", tuple(row))
+                    if "simulations" in tables:
+                        for row in old.execute("SELECT id,username,sim_type,title,parameters_json,result_json,created_at FROM simulations"):
+                            conn.execute("INSERT INTO simulations(id,username,sim_type,title,parameters_json,result_json,created_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING", tuple(row))
+                    old.close()
+                    conn.execute("SELECT setval(pg_get_serial_sequence('search_history','id'), GREATEST(COALESCE((SELECT MAX(id) FROM search_history),1),1), true)")
+                    conn.execute("SELECT setval(pg_get_serial_sequence('simulations','id'), GREATEST(COALESCE((SELECT MAX(id) FROM simulations),1),1), true)")
+                except (sqlite3.Error, OSError):
+                    try: old.close()
+                    except Exception: pass
+                    # Baza Neon pozostaje gotowa; brak pliku starej bazy nie blokuje startu.
+                    pass
+        else:
+            conn.executescript("""
+            CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY COLLATE NOCASE, salt TEXT NOT NULL, password_hash TEXT NOT NULL, created_at INTEGER NOT NULL, avatar_data TEXT);
+            CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, expires_at INTEGER NOT NULL, FOREIGN KEY(username) REFERENCES users(username) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS search_history (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL, category TEXT NOT NULL, query TEXT NOT NULL, created_at INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS idx_history_user ON search_history(username, id DESC);
+            CREATE TABLE IF NOT EXISTS simulations (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL, sim_type TEXT NOT NULL, title TEXT NOT NULL, parameters_json TEXT NOT NULL, result_json TEXT NOT NULL, created_at INTEGER NOT NULL, FOREIGN KEY(username) REFERENCES users(username) ON DELETE CASCADE);
+            CREATE INDEX IF NOT EXISTS idx_simulations_user ON simulations(username, id DESC);
+            """)
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+            if "avatar_data" not in columns:
+                conn.execute("ALTER TABLE users ADD COLUMN avatar_data TEXT")
 
 def password_digest(password, salt_hex):
     return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), 310000).hex()
@@ -1203,7 +1316,7 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 <article class="stat panel"><span class="stat-icon">♙</span><small id="personnel-label">PERSONEL W CZYNNEJ SŁUŻBIE</small><strong id="personnel">—</strong><span class="muted" id="personnel-year">Ładowanie</span><span class="muted" id="personnel-definition"></span></article></div>
 <div class="stats">
 <article class="stat panel"><span class="stat-icon">▣</span><small>WYDATKI WOJSKOWE (USD)</small><strong id="military-spending">—</strong><span class="muted" id="military-spending-year">Ładowanie</span></article>
-<article class="stat panel"><span class="stat-icon">♙</span><small>PERSONEL / 1000 MIESZKAŃCÓW</small><strong id="personnel-ratio">—</strong><span class="muted">Wskaźnik orientacyjny</span></article>
+<article class="stat panel"><span class="stat-icon">♙</span><small>PERSONEL / 1000 MIESZKAŃCÓW</small><strong id="personnel-ratio">—</strong><span class="muted">Wskaźnik orientacyjny</span><span class="muted" id="personnel-ratio-note"></span></article>
 <article class="stat panel"><span class="stat-icon">⌖</span><small>STOLICA</small><strong id="capital">—</strong><span class="muted">Dane World Bank</span></article>
 <article class="stat panel"><span class="stat-icon">▦</span><small>POWIERZCHNIA (KM²)</small><strong id="land-area">—</strong><span class="muted" id="land-area-year">Ładowanie</span></article></div><p class="source-line">Dane obronne: <a href="https://www.sipri.org/databases/milex" target="_blank" rel="noopener">SIPRI — wydatki wojskowe</a> · <a href="https://ourworldindata.org/grapher/military-personnel" target="_blank" rel="noopener">Our World in Data — personel</a> · <a href="https://datahelpdesk.worldbank.org/knowledgebase/articles/889392" target="_blank" rel="noopener">World Bank API</a>. Brak danych nie jest zamieniany na zero.</p></section>
 </div><div class="page-view" data-view="country"><section class="panel" style="padding:20px;margin-top:24px"><div class="eyebrow">PROFIL PAŃSTWA</div><h3>Informacje ogólne</h3><div class="details" style="margin-top:14px"><div><small>REGION</small><b id="region">—</b></div><div><small>GRUPA DOCHODOWA</small><b id="income-level">—</b></div></div><p class="desc">Raport obejmuje ludność, gospodarkę, wydatki wojskowe, personel wojskowy, powierzchnię i podstawowe informacje o państwie. Wartości pochodzą z publicznych baz danych; rok obserwacji jest wyświetlany przy każdym wskaźniku. Seria IISS/World Bank kończy się na 2020 r.; aplikacja porównuje ją z odrębną serią Correlates of War, której dane sięgają 2022 r., i pokazuje nowszą obserwację, jeśli jest dostępna. Wskaźnik dotyczy personelu w czynnej służbie, a nie rezerw; zakres formacji uwzględnianych przez źródła jest różny, dlatego źródło i rok są wyświetlane przy liczbie. Wskaźnik personelu na 1000 mieszkańców jest liczony tylko wtedy, gdy oba pomiary pochodzą z tego samego roku.</p><p class="disclaimer">Dane mogą być niepełne lub opóźnione. Wydatki wojskowe i liczebność personelu są wskaźnikami ogólnymi, a nie opisem gotowości lub rozmieszczenia sił.</p></section>
@@ -1618,7 +1731,7 @@ async function loadCountry(forceRefresh=false){
   $('personnel-definition').textContent=data.personnel_scope==='active_regular'?tr('Regularne siły zbrojne; rezerwy nie są wliczane.'):data.personnel_scope==='active_with_paramilitary'?tr('Czynne siły i kwalifikowane formacje paramilitarne; rezerwy nie są wliczane.'):tr('Brak porównywalnej obserwacji.');
   $('military-spending').textContent=data.reported_spending!=null?money(data.reported_spending):'Brak danych';
   $('military-spending-year').textContent=data.military_expenditure?tr('Rok:')+' '+data.military_expenditure.year+' · '+(data.military_expenditure_source||'public source'):tr('Brak obserwacji w źródle');
-  $('personnel-ratio').textContent=data.personnel_per_1000!=null?Number(data.personnel_per_1000).toFixed(2):'Brak danych';
+  $('personnel-ratio').textContent=data.personnel_per_1000!=null?Number(data.personnel_per_1000).toFixed(2):'Brak danych';$('personnel-ratio-note').textContent=data.personnel_ratio_note||'';
   $('capital').textContent=data.capital||'Brak danych';$('region').textContent=data.region||'Brak danych';$('income-level').textContent=data.income_level||'Brak danych';
   $('land-area').textContent=data.land_area?fmt(data.land_area.value):'Brak danych';$('land-area-year').textContent=data.land_area?tr('Rok:')+' '+data.land_area.year:tr('Brak danych');
   
@@ -1672,7 +1785,7 @@ async function openStock(item){
  $('stock-meta').textContent=[item.exchange,item.country].filter(Boolean).join(' · ')||'Szczegóły spółki';
  $('stock-chart-note').textContent='Pobieranie historii…';
  activeStockPoints=[];
- drawStockChart([]);
+ drawStockChart([], true);
  try{
   const r=await fetch('/api/stocks/history?symbol='+encodeURIComponent(item.symbol));
   const d=await r.json();if(!r.ok)throw Error(d.error||'Brak historii');
@@ -1683,7 +1796,7 @@ async function openStock(item){
  }catch(e){activeStockPoints=[];$('stock-chart-note').textContent=e.message;drawStockChart([]);}
 }
 let stockChartGeometry=null;
-function drawStockChart(points){
+function drawStockChart(points, loading=false){
  const canvas=$('stock-chart'),tooltip=$('stock-tooltip');if(!canvas)return;
  const rect=canvas.getBoundingClientRect(),ratio=Math.max(1,window.devicePixelRatio||1);
  const w=Math.max(300,rect.width||canvas.parentElement?.clientWidth||700),h=Math.max(200,rect.height||320);
@@ -1692,7 +1805,7 @@ function drawStockChart(points){
  const locale=currentLanguage==='zh'?'zh-CN':currentLanguage;
  ctx.font='10px Manrope, sans-serif';ctx.fillStyle='#91a2ac';
  const valid=(points||[]).filter(p=>p&&Number.isFinite(Number(p.close))&&p.date).map(p=>({...p,close:Number(p.close)})).sort((a,b)=>String(a.date).localeCompare(String(b.date)));
- if(!valid.length){ctx.textAlign='left';ctx.fillText(tr('Brak historii do narysowania'),12,25);stockChartGeometry=null;tooltip.hidden=true;return;}
+ if(!valid.length){ctx.textAlign='left';ctx.fillStyle='#91a2ac';ctx.fillText(loading?tr('Pobieranie danych…'):tr('Brak historii do narysowania'),12,25);stockChartGeometry=null;tooltip.hidden=true;return;}
  const values=valid.map(p=>p.close),rawMin=Math.min(...values),rawMax=Math.max(...values),rawRange=rawMax-rawMin;
  const pad=rawRange?rawRange*.08:Math.max(Math.abs(rawMax)*.015,.01),min=rawMin-pad,max=rawMax+pad,range=max-min;
  const plot={left:76,right:w-18,top:24,bottom:h-48};
@@ -2116,16 +2229,16 @@ class MilitaryAIHandler(BaseHTTPRequestHandler):
                         digest = password_digest(password, salt)
                         conn.execute("INSERT INTO users(username, salt, password_hash, created_at) VALUES(?,?,?,?)", (username, salt, digest, int(time.time())))
                     else:
-                        row = conn.execute("SELECT username, salt, password_hash FROM users WHERE username=? COLLATE NOCASE", (username,)).fetchone()
+                        row = conn.execute("SELECT username, salt, password_hash FROM users WHERE lower(username)=lower(?)", (username,)).fetchone()
                         if not row or not hmac.compare_digest(password_digest(password, row["salt"]), row["password_hash"]):
                             json_response(self, {"error": "Nieprawidłowa nazwa użytkownika lub hasło."}, 401)
                             return
                         username = row["username"]
                 create_session(self, username)
                 json_response(self, {"user": username})
-            except sqlite3.IntegrityError:
+            except DB_INTEGRITY_ERRORS:
                 json_response(self, {"error": "Ta nazwa użytkownika jest już zajęta."}, 409)
-            except sqlite3.Error:
+            except DB_ERRORS:
                 json_response(self, {"error": "Błąd bazy danych. Sprawdź konfigurację pamięci trwałej."}, 500)
             return
         if path == "/api/simulations":
@@ -2148,7 +2261,7 @@ class MilitaryAIHandler(BaseHTTPRequestHandler):
                 else:
                     result={"summary":f"Przy stałym tempie wzrostu {rate:.2f}% rocznie wartość {start:,.2f} zmieniłaby się do {values[-1]:,.2f} po {years} latach.","labels":labels,"values":values}
                 params={"start":start,"rate":rate,"years":years}; now=int(time.time())
-                with db_connect() as conn:cur=conn.execute("INSERT INTO simulations(username,sim_type,title,parameters_json,result_json,created_at) VALUES(?,?,?,?,?,?)",(user,kind,title,json.dumps(params),json.dumps(result,ensure_ascii=False),now));sim_id=cur.lastrowid
+                with db_connect() as conn:cur=conn.execute("INSERT INTO simulations(username,sim_type,title,parameters_json,result_json,created_at) VALUES(?,?,?,?,?,?) RETURNING id",(user,kind,title,json.dumps(params),json.dumps(result,ensure_ascii=False),now));sim_row=cur.fetchone();sim_id=sim_row["id"] if isinstance(sim_row, dict) else sim_row[0]
                 save_history(user,"AI Studio",title)
                 json_response(self,{"id":sim_id,"type":kind,"title":title,"parameters":params,"result":result,"created_at":now})
             except Exception as exc:json_response(self,{"error":str(exc)},400)

@@ -1,6 +1,6 @@
 # Military and Economy Informations
 
-Edukacyjna aplikacja webowa w Pythonie, korzystająca z publicznych źródeł danych. Projekt nie wymaga płatnych bibliotek Python ani klucza API do podstawowych funkcji. Główna aplikacja pozostaje w `app.py` i korzysta z SQLite.
+Edukacyjna aplikacja webowa w Pythonie, korzystająca z publicznych źródeł danych. Projekt nie wymaga płatnych bibliotek Python ani klucza API do podstawowych funkcji. Główna aplikacja pozostaje w `app.py`; lokalnie używa SQLite, a po ustawieniu `DATABASE_URL` na Renderze może korzystać z trwałej bazy PostgreSQL w Neon.
 
 ## Uruchomienie lokalne
 
@@ -21,16 +21,16 @@ Następnie otwórz `http://localhost:8000`.
 - **Wzrosty i spadki akcji:** listy do 20 największych wzrostów i spadków bazują na publicznym rankingu Yahoo Finance day_gainers/day_losers, czyli rzeczywistych dziennych zmianach kursów względem poprzedniego zamknięcia, a nie na historii wyszukiwań użytkownika. Bezpłatny ranking dostępny bez klucza obejmuje rynek USA, nie cały świat; może być opóźniony. Aplikacja pokazuje czas ostatniej aktualizacji i nie zastępuje niedostępnych notowań wynikami wyszukiwania.
 - **Waluty:** katalog walut z Frankfurter API, podpowiedzi podczas wpisywania kodu, nazwy lub kraju, kursy historyczne i wykresy z osiami oraz podpowiedzią daty i kursu po najechaniu na wykres. Dane referencyjne z banków centralnych, a nie notowania transakcyjne na żywo. Waluty i wyszukiwanie spółek są dostępne bez logowania.
 - **Counter:** zdjęcie przedmiotu, OCR (odczyt tekstu z etykiet i napisów), opis stanu oraz szukanie cen ofertowych z publicznych wyników. Zapytania obejmują m.in. Allegro, OLX, eBay i Ceneo, o ile wyszukiwarki zwrócą indeksowane wyniki. Nie jest to bezpośrednia integracja z API Allegro. OCR odczytuje widoczne znaki, ale nie rozpoznaje pewnie samego obiektu ani jego stanu. Jeśli nie ma dość porównywalnych cen, Counter nie zgaduje.
-- **AI Studio — symulacje:** scenariusze wzrostu PKB, wartości akcji, inflacji/siły nabywczej, zagregowanego budżetu obronnego oraz obrazkowa symulacja aerodynamiki Formuły 1 z regulowaną prędkością i kątem skrzydła. Model F1 jest poglądowy i nie zastępuje obliczeń CFD. Wyniki są obliczeniami opartymi na podanych założeniach, nie prognozami ani rekomendacjami. Symulacje zapisują się w SQLite i są widoczne w przewijanej historii, z przyciskiem ponownego otwarcia.
+- **AI Studio — symulacje:** scenariusze wzrostu PKB, wartości akcji, inflacji/siły nabywczej, zagregowanego budżetu obronnego oraz obrazkowa symulacja aerodynamiki Formuły 1 z regulowaną prędkością i kątem skrzydła. Model F1 jest poglądowy i nie zastępuje obliczeń CFD. Wyniki są obliczeniami opartymi na podanych założeniach, nie prognozami ani rekomendacjami. Symulacje zapisują się w bazie serwerowej (PostgreSQL/Neon po ustawieniu `DATABASE_URL`, w przeciwnym razie SQLite) i są widoczne w przewijanej historii, z przyciskiem ponownego otwarcia.
 - **AI Studio — obrazy:** generator korzysta z zewnętrznego, bezpłatnego endpointu obrazu. Usługa może mieć limity, kolejki lub przerwy w działaniu; nie jest częścią hostingu Render i nie ma gwarancji dostępności.
 - **Asystent M&E-AI:** wyszukiwanie internetowe dla pytań o aktualne informacje oraz kalkulator. To asystent oparty na istniejących regułach i źródłach danych, nie podłączony do płatnego modelu językowego.
 - **Języki:** polski, angielski, niemiecki, hiszpański, chiński, francuski, portugalski, rosyjski, japoński, włoski i arabski. Wybór znajduje się w zakładce Ustawienia oraz w okienku pod ikoną koła zębatego.
 
 ## Logowanie i przechowywanie historii
 
-Logowanie działa przez własną nazwę użytkownika i hasło. Aplikacja nie używa Google OAuth, Gmail ani Google Fonts. Symulacje zapisują się w bazie SQLite po stronie serwera, a dodatkowa kopia historii jest przechowywana w pamięci lokalnej przeglądarki tego użytkownika.
+Logowanie działa przez własną nazwę użytkownika i hasło. Aplikacja nie używa Google OAuth, Gmail ani Google Fonts. Konta, sesje i historia są zapisywane po stronie serwera; dla trwałości na Renderze skonfiguruj Neon zgodnie z sekcją poniżej.
 
-**Ważne dla Render Free:** darmowe usługi Render mają efemeryczny system plików. Plik SQLite (a więc konta i historia serwerowa) może zostać utracony po ponownym uruchomieniu, uśpieniu lub wdrożeniu. Historia symulacji ma kopię w localStorage, ale działa ona tylko w tej samej przeglądarce i może zniknąć po wyczyszczeniu jej danych. Trwałe przechowywanie po stronie serwera wymaga zewnętrznej bazy danych lub usługi z trwałym dyskiem. Szczegóły: `https://render.com/docs/free`.
+**Ważne dla Render Free:** lokalny plik SQLite może zostać utracony po restarcie lub wdrożeniu. Aby zachować konta i historię, ustaw `DATABASE_URL` na bazę PostgreSQL Neon. Szczegóły: `https://render.com/docs/free`.
 
 ## Źródła i ograniczenia
 
@@ -51,6 +51,15 @@ Dane giełdowe i walutowe mogą być opóźnione, niekompletne lub niedostępne 
 W Render ustaw Build Command: `pip install -r requirements.txt` oraz Start Command: `python app.py`. Aplikacja używa własnego serwera HTTP w `app.py` (nie jest aplikacją WSGI/Flask dla `gunicorn app:app`).
 
 Plik `render.yaml` zachowuje dotychczasową konfigurację usługi. Aby wdrożyć aktualizację, podmień pliki w repozytorium GitHub i pozwól Render wykonać wdrożenie. Nie mam dostępu do Twojego konta GitHub ani Render, więc nie wdrażam zmian bezpośrednio.
+
+
+## Trwałe konta i historia przez Neon PostgreSQL
+
+Aplikacja używa PostgreSQL, gdy w środowisku ustawiono `DATABASE_URL`; bez tej zmiennej uruchamia lokalne SQLite (do pracy lokalnej). Na Renderze ustaw w **Environment** zmienną `DATABASE_URL` na connection string z Neon (najlepiej pooled connection string z `sslmode=require`). Pakiet `psycopg[binary]` jest instalowany z `requirements.txt`.
+
+W PostgreSQL przechowywane są konta, zahaszowane hasła, sesje logowania, historia wyszukiwania, historia symulacji i zdjęcia profilowe. Dane pozostają w bazie Neon po restartach i wdrożeniach Render. Przy pierwszym uruchomieniu, jeśli stary plik `mai.sqlite3` nadal istnieje i baza Neon jest pusta, aplikacja spróbuje przenieść z niego konta i historię. Jeśli starego pliku nie ma, wcześniej utraconych danych nie da się odtworzyć.
+
+**Ważne:** samo utworzenie projektu w Neon nie łączy go ze stroną. Zmienna `DATABASE_URL` musi być dodana do usługi Render i aplikacja musi zostać ponownie wdrożona. Nie publikuj connection stringu ani hasła do bazy.
 
 ## Personel wojskowy
 

@@ -1,1 +1,2 @@
-# M&E-AI: free public data sources; no Google OAuth, Gmail or paid API dependencies.
+# Public data app dependencies; psycopg enables persistent Neon PostgreSQL storage.
+psycopg[binary]>=3.2,<4
