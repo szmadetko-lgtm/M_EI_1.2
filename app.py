@@ -1521,7 +1521,52 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 
 <script>
 const $=id=>document.getElementById(id), country=$('country');
-let activeUsername='';function showPage(name){document.querySelectorAll('.page-view').forEach(v=>v.classList.toggle('active',v.dataset.view===name));document.querySelectorAll('.nav[data-page]').forEach(a=>a.classList.toggle('active',a.dataset.page===name));if(name==='history'){if(activeUsername){loadHistory();loadImageHistory();}}if(name==='comparison'){if(countryRows.length)loadComparison();else loadCountries().then(()=>loadComparison());}if(name==='country'){if(countryRows.length)loadCountry();else loadCountries().then(()=>loadCountry());}if(name==='markets'&&activeUsername)loadMovers();history.replaceState(null,'','#'+name);window.scrollTo({top:0,behavior:'smooth'});}
+let activeUsername='';
+// Authentication controls are initialized immediately, before the rest of the page.
+let authMode='login';
+function setAuthMode(mode){
+ authMode=mode==='register'?'register':'login';
+ const confirmField=$('auth-confirm');
+ confirmField.classList.toggle('auth-hidden',authMode!=='register');
+ confirmField.required=authMode==='register';
+ confirmField.value='';
+ $('auth-submit').textContent=authMode==='register'?'STWÓRZ KONTO':'ZALOGUJ SIĘ';
+ $('auth-error').textContent='';
+ $('auth-password').autocomplete=authMode==='register'?'new-password':'current-password';
+}
+$('show-login').addEventListener('click',()=>setAuthMode('login'));
+$('show-register').addEventListener('click',()=>setAuthMode('register'));
+async function checkSession(){
+ try{
+  const r=await fetch('/api/me',{credentials:'same-origin',cache:'no-store'});
+  const d=await r.json();
+  if(r.ok&&d.user){
+   $('auth-cover').classList.add('auth-hidden');activeUsername=d.user;
+   $('profile-label').textContent='Zalogowano: '+d.user;
+   if(d.avatar)$('avatar-preview').src=d.avatar;
+   loadHistory();loadSimulationHistory();loadImageHistory();
+  }else{$('auth-cover').classList.remove('auth-hidden');}
+ }catch(e){$('auth-error').textContent='Nie można połączyć się z serwerem. Odśwież stronę lub sprawdź logi serwera.';}
+}
+$('auth-form').addEventListener('submit',async e=>{
+ e.preventDefault();$('auth-error').textContent='';
+ const username=$('auth-username').value.trim(),password=$('auth-password').value,confirm=$('auth-confirm').value;
+ if(authMode==='register'&&password!==confirm){$('auth-error').textContent='Hasła nie są identyczne.';return;}
+ const submit=$('auth-submit');submit.disabled=true;
+ try{
+  const r=await fetch('/api/'+(authMode==='register'?'register':'login'),{credentials:'same-origin',method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password,confirm})});
+  const d=await r.json();if(!r.ok)throw Error(d.error||'Nie udało się zalogować.');
+  $('auth-cover').classList.add('auth-hidden');activeUsername=d.user;
+  $('profile-label').textContent='Zalogowano: '+d.user;
+  loadHistory();loadSimulationHistory();loadImageHistory();
+ }catch(err){$('auth-error').textContent=err.message||'Wystąpił błąd logowania.';}
+ finally{submit.disabled=false;}
+});
+$('logout-button').addEventListener('click',async()=>{
+ try{await fetch('/api/logout',{credentials:'same-origin',method:'POST'});}catch(e){}
+ $('auth-cover').classList.remove('auth-hidden');activeUsername='';$('profile-label').textContent='Nie zalogowano';setAuthMode('login');
+});
+function showPage(name){document.querySelectorAll('.page-view').forEach(v=>v.classList.toggle('active',v.dataset.view===name));document.querySelectorAll('.nav[data-page]').forEach(a=>a.classList.toggle('active',a.dataset.page===name));if(name==='history'){if(activeUsername){loadHistory();loadImageHistory();}}if(name==='comparison'){if(countryRows.length)loadComparison();else loadCountries().then(()=>loadComparison());}if(name==='country'){if(countryRows.length)loadCountry();else loadCountries().then(()=>loadCountry());}if(name==='markets'&&activeUsername)loadMovers();history.replaceState(null,'','#'+name);window.scrollTo({top:0,behavior:'smooth'});}
 $('open-settings').addEventListener('click',()=>{$('language-select-modal').value=currentLanguage;$('settings-modal').classList.add('open');});$('close-settings').addEventListener('click',()=>$('settings-modal').classList.remove('open'));$('settings-modal').addEventListener('click',e=>{if(e.target===$('settings-modal'))$('settings-modal').classList.remove('open');});$('settings-tab-link').addEventListener('click',()=>{$('settings-modal').classList.remove('open');showPage('settings');});$('language-select-modal').addEventListener('change',e=>applyLanguage(e.target.value));
 document.querySelectorAll('.nav[data-page]').forEach(a=>a.addEventListener('click',e=>{e.preventDefault();showPage(a.dataset.page);}));
 const LANGUAGE_NAMES={pl:'Polski',en:'English',de:'Deutsch',es:'Español',zh:'中文',fr:'Français',pt:'Português',ru:'Русский',ja:'日本語',it:'Italiano',ar:'العربية'};
@@ -1903,13 +1948,6 @@ async function loadComparison(forceRefresh=false){
 }
 $('compare-country-a').addEventListener('change',loadComparison);$('compare-country-b').addEventListener('change',loadComparison);$('comparison-refresh').addEventListener('click',()=>loadComparison(true));handleCompareCountryInput('a');handleCompareCountryInput('b');
 
-let authMode='login';
-function setAuthMode(mode){authMode=mode;$('auth-confirm').classList.toggle('auth-hidden',mode!=='register');$('auth-submit').textContent=mode==='register'?tr('STWÓRZ KONTO'):tr('ZALOGUJ SIĘ');$('auth-error').textContent='';$('auth-password').autocomplete=mode==='register'?'new-password':'current-password';}
-$('show-login').addEventListener('click',()=>setAuthMode('login'));
-$('show-register').addEventListener('click',()=>setAuthMode('register'));
-async function checkSession(){try{const r=await fetch('/api/me');const d=await r.json();if(r.ok&&d.user){$('auth-cover').classList.add('auth-hidden');activeUsername=d.user;$('profile-label').textContent='Zalogowano: '+d.user;if(d.avatar)$('avatar-preview').src=d.avatar;loadHistory();loadSimulationHistory();loadImageHistory();}else{$('auth-cover').classList.remove('auth-hidden');}}catch(e){$('auth-error').textContent='Nie można połączyć się z serwerem.';}}
-$('auth-form').addEventListener('submit',async e=>{e.preventDefault();$('auth-error').textContent='';const username=$('auth-username').value.trim(),password=$('auth-password').value,confirm=$('auth-confirm').value;if(authMode==='register'&&password!==confirm){$('auth-error').textContent='Hasła nie są identyczne.';return;}try{const r=await fetch('/api/'+(authMode==='register'?'register':'login'),{credentials:'same-origin',method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password,confirm})});const d=await r.json();if(!r.ok)throw Error(d.error||'Nie udało się zalogować.');$('auth-cover').classList.add('auth-hidden');activeUsername=d.user;$('profile-label').textContent='Zalogowano: '+d.user;loadHistory();loadSimulationHistory();loadImageHistory();}catch(err){$('auth-error').textContent=err.message;}});
-$('logout-button').addEventListener('click',async()=>{await fetch('/api/logout',{method:'POST'});$('auth-cover').classList.remove('auth-hidden');activeUsername='';$('profile-label').textContent='Nie zalogowano';});
 const counterPhoto=$('counter-photo');let counterOcrText='';
 counterPhoto.addEventListener('change',async()=>{const f=counterPhoto.files[0];counterOcrText='';if(!f){$('counter-preview').hidden=true;return;}if(f.size>1500000){alert('Maksymalny rozmiar zdjęcia to 1,5 MB.');counterPhoto.value='';return;}const reader=new FileReader();reader.onload=async()=>{$('counter-preview').src=reader.result;$('counter-preview').hidden=false;$('counter-ocr-status').textContent='Odczytuję tekst ze zdjęcia…';try{if(!window.Tesseract)throw Error('Biblioteka OCR jest niedostępna.');const result=await Tesseract.recognize(reader.result,'eng+pol');counterOcrText=(result.data.text||'').replace(/\s+/g,' ').trim().slice(0,900);$('counter-ocr-status').textContent=counterOcrText?'Odczytany tekst: '+counterOcrText:'Nie znaleziono czytelnego tekstu. Wpisz nazwę ręcznie.';if(!$('counter-name').value.trim()&&counterOcrText){$('counter-name').value=counterOcrText.split(/[,;|]/)[0].slice(0,180);}}catch(e){$('counter-ocr-status').textContent='OCR niedostępny: '+e.message+' Wpisz nazwę ręcznie.';}};reader.readAsDataURL(f);});
 $('counter-estimate').addEventListener('click',async()=>{let name=$('counter-name').value.trim(),condition=$('counter-condition').value,notes=$('counter-notes').value.trim(),file=counterPhoto.files[0];if(name.length<3&&counterOcrText.length>=3){name=counterOcrText.slice(0,180);$('counter-name').value=name;}if(name.length<3){alert('Wpisz nazwę lub model przedmiotu.');return;}const out=$('counter-result');out.textContent='Wyszukiwanie porównywalnych ofert z wielu serwisów…';$('counter-estimate').disabled=true;try{let photo='';if(file){photo=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(file);});}const combinedNotes=[notes,counterOcrText?'Tekst odczytany ze zdjęcia (OCR): '+counterOcrText:''].filter(Boolean).join(' | ');const r=await fetch('/api/counter/estimate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,condition,notes:combinedNotes,photo,language:currentLanguage})});const d=await r.json();if(!r.ok)throw Error(d.error||'Nie udało się przygotować wyceny.');out.textContent=d.answer;}catch(e){out.textContent=e.message;}finally{$('counter-estimate').disabled=false;}});

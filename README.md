@@ -13,3 +13,5 @@ This update reduces work performed immediately after opening the website.
 Replace the project files in GitHub with the files in this ZIP and let Render deploy the commit. The start command remains `python app.py`.
 
 If the site still appears stuck after deployment, check the Render service Logs for database connection errors, worker restarts, or upstream data-provider timeouts. This update prevents several expensive data requests from being launched together on the dashboard, but it cannot make an external data provider respond faster.
+
+- Naprawiono formularz logowania i rejestracji: przełączanie trybu działa od początku, a ukryte pole potwierdzenia hasła nie blokuje logowania.
