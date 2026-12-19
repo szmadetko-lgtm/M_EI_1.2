@@ -452,6 +452,8 @@ def country_data(code):
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 DB_PATH = os.environ.get("MAI_DB_PATH", "mai.sqlite3")
 SESSION_DAYS = 30
+DB_BACKEND_POSTGRES = bool(DATABASE_URL)
+DB_FALLBACK_NOTICE = False
 
 try:
     import psycopg
@@ -497,16 +499,28 @@ class DatabaseConnection:
 
 
 def db_connect():
-    if DATABASE_URL:
-        if not PG_AVAILABLE:
-            raise RuntimeError("DATABASE_URL jest ustawione, ale brakuje pakietu psycopg. Wdróż requirements.txt ponownie.")
+    global DB_BACKEND_POSTGRES, DB_FALLBACK_NOTICE
+    if DB_BACKEND_POSTGRES and PG_AVAILABLE:
         url = DATABASE_URL
         if url.startswith("postgres://"):
             url = "postgresql://" + url[len("postgres://"):]
         if "sslmode=" not in url:
             url += ("&" if "?" in url else "?") + "sslmode=require"
-        raw = psycopg.connect(url, connect_timeout=10, row_factory=dict_row)
-        return DatabaseConnection(raw, postgres=True)
+        try:
+            raw = psycopg.connect(url, connect_timeout=8, row_factory=dict_row)
+            return DatabaseConnection(raw, postgres=True)
+        except Exception as exc:
+            # Keep the web app available when Neon is temporarily unreachable or
+            # psycopg is missing; local SQLite allows account access for this run.
+            DB_BACKEND_POSTGRES = False
+            if not DB_FALLBACK_NOTICE:
+                print(f"[DATABASE WARNING] PostgreSQL unavailable; using local SQLite for this run: {type(exc).__name__}: {exc}")
+                DB_FALLBACK_NOTICE = True
+    elif DATABASE_URL and not PG_AVAILABLE:
+        DB_BACKEND_POSTGRES = False
+        if not DB_FALLBACK_NOTICE:
+            print("[DATABASE WARNING] DATABASE_URL is set but psycopg is not installed; using local SQLite for this run.")
+            DB_FALLBACK_NOTICE = True
     folder = os.path.dirname(os.path.abspath(DB_PATH))
     os.makedirs(folder, exist_ok=True)
     raw = sqlite3.connect(DB_PATH, timeout=15)
@@ -514,9 +528,9 @@ def db_connect():
     return DatabaseConnection(raw, postgres=False)
 
 
-def init_db():
+def _init_db_once():
     with db_connect() as conn:
-        if DATABASE_URL:
+        if DB_BACKEND_POSTGRES:
             conn.executescript("""
             CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, salt TEXT NOT NULL, password_hash TEXT NOT NULL, created_at BIGINT NOT NULL, avatar_data TEXT);
             CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users (lower(username));
@@ -568,6 +582,20 @@ def init_db():
             columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
             if "avatar_data" not in columns:
                 conn.execute("ALTER TABLE users ADD COLUMN avatar_data TEXT")
+
+def init_db():
+    global DB_BACKEND_POSTGRES, DB_FALLBACK_NOTICE
+    try:
+        _init_db_once()
+    except Exception as exc:
+        if not DB_BACKEND_POSTGRES:
+            raise
+        DB_BACKEND_POSTGRES = False
+        if not DB_FALLBACK_NOTICE:
+            print(f"[DATABASE WARNING] PostgreSQL initialization failed; using local SQLite for this run: {type(exc).__name__}: {exc}")
+            DB_FALLBACK_NOTICE = True
+        _init_db_once()
+
 
 def password_digest(password, salt_hex):
     return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), 310000).hex()
@@ -2448,8 +2476,12 @@ class MilitaryAIHandler(BaseHTTPRequestHandler):
                 json_response(self, {"user": username})
             except DB_INTEGRITY_ERRORS:
                 json_response(self, {"error": "Ta nazwa użytkownika jest już zajęta."}, 409)
-            except DB_ERRORS:
-                json_response(self, {"error": "Błąd bazy danych. Sprawdź konfigurację pamięci trwałej."}, 500)
+            except DB_ERRORS as exc:
+                print(f"[AUTH DATABASE ERROR] {type(exc).__name__}: {exc}")
+                json_response(self, {"error": "Database error. Check the DATABASE_URL connection and redeploy the latest requirements.txt."}, 500)
+            except Exception as exc:
+                print(f"[AUTH ERROR] {type(exc).__name__}: {exc}")
+                json_response(self, {"error": "Authentication service is temporarily unavailable. Check the server logs."}, 500)
             return
         if path == "/api/simulations":
             user=require_user(self)

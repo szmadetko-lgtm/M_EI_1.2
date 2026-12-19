@@ -96,3 +96,10 @@ Profil państwa i porównanie państw pokazują publiczny wskaźnik personelu w 
 - Profil spółki pokazuje pełną nazwę emitenta, klasę akcji, rynek notowania oraz kraj rejestracji, jeśli informacja jest potwierdzona w źródle. Nie utożsamia kraju notowania z krajem rejestracji.
 - Dodano endpoint `/api/stocks/company` do pobierania danych o emitencie. Dla LBTYA/LBTYB/LBTYK nazwa emitenta to Liberty Global Ltd., akcje są notowane na Nasdaq, a spółka jest zarejestrowana na Bermudach.
 - Dla innych tickerów kraj rejestracji jest pokazywany tylko wtedy, gdy jest dostępny w danych emitenta SEC; w przeciwnym razie interfejs nie zgaduje.
+
+
+## Naprawa logowania i tworzenia kont
+
+Najnowsza wersja uruchamia serwer kont również wtedy, gdy połączenie z PostgreSQL/Neon jest niedostępne: zapisuje wtedy konta tymczasowo w lokalnym SQLite, aby formularz logowania nie blokował całej strony. W logach Render pojawi się ostrzeżenie `[DATABASE WARNING]`. **SQLite na darmowym Renderze nie jest trwałe** — aby konta i historia przetrwały restart lub ponowne wdrożenie, ustaw poprawne `DATABASE_URL` z Neon i upewnij się, że `psycopg[binary]` zostało zainstalowane z `requirements.txt`.
+
+Jeżeli logowanie nadal nie działa, w Render → Logs szukaj wpisów `[DATABASE WARNING]`, `[AUTH DATABASE ERROR]` lub `[AUTH ERROR]`. Nie publikuj publicznie pełnego `DATABASE_URL`, ponieważ zawiera dane dostępowe.
