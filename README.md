@@ -16,7 +16,7 @@ Następnie otwórz `http://localhost:8000`.
 - **Osobne widoki w jednej stronie:** panel główny, profil państwa, gospodarka, giełda, waluty, Counter, AI Studio, historia i asystent. Nawigacja przełącza widoki bez otwierania osobnych witryn.
 - **Okna szczegółów:** wybrana spółka otwiera się w oknie modalnym na stronie. Ustawienia profilu otwierają się ikoną koła zębatego w górnym pasku.
 - **Porównanie państw:** dwa pola z podpowiedziami nazw krajów; można wpisać nazwę lub wybrać podpowiedź. Zestawienie obejmuje wskaźniki gospodarcze i zagregowane dane obronne, pokazuje rok obserwacji i jawnie oznacza braki danych. Wskaźniki o wartości 0 nie są pomijane.
-- **Gospodarka:** wskaźniki makroekonomiczne World Bank z rokiem obserwacji.
+- **Gospodarka:** wskaźniki makroekonomiczne World Bank z rokiem obserwacji, w tym rezerwy międzynarodowe (aktywa rezerwowe, w tym złoto, w USD); jeśli seria łączna nie ma obserwacji, aplikacja próbuje serię rezerw bez złota i oznacza właściwy kod źródłowy.
 - **Giełda:** wyszukiwanie spółek korzysta z Yahoo Finance oraz globalnego katalogu referencyjnego obejmującego około 48,8 tys. spółek (dodatkowo katalog źródłowy zawiera ETF-y), z ponad 80 giełd i około 97 krajów. Uzupełniają go katalogi Nasdaq Trader i SEC. Globalny katalog jest pobierany z publicznego repozytorium i buforowany przez 24 godziny; jeśli źródło katalogu jest niedostępne, aplikacja nadal próbuje wyszukiwać przez Yahoo, Nasdaq i SEC. Dzienne wykresy Stooq/Yahoo Finance pokazują historię kursu, daty i podpowiedź po najechaniu.
 - **Wzrosty i spadki akcji:** listy do 20 największych wzrostów i spadków bazują na publicznym rankingu Yahoo Finance day_gainers/day_losers, czyli rzeczywistych dziennych zmianach kursów względem poprzedniego zamknięcia, a nie na historii wyszukiwań użytkownika. Bezpłatny ranking dostępny bez klucza obejmuje rynek USA, nie cały świat; może być opóźniony. Aplikacja pokazuje czas ostatniej aktualizacji i nie zastępuje niedostępnych notowań wynikami wyszukiwania.
 - **Waluty:** katalog walut z Frankfurter API, podpowiedzi podczas wpisywania kodu, nazwy lub kraju, kursy historyczne i wykresy z osiami oraz podpowiedzią daty i kursu po najechaniu na wykres. Dane referencyjne z banków centralnych, a nie notowania transakcyjne na żywo. Waluty i wyszukiwanie spółek są dostępne bez logowania.
@@ -63,7 +63,7 @@ W PostgreSQL przechowywane są konta, zahaszowane hasła, sesje logowania, histo
 
 ## Personel wojskowy
 
-Profil państwa i porównanie państw pokazują publiczny wskaźnik personelu w czynnej służbie wraz z rokiem i źródłem. Aplikacja korzysta z szeregu World Bank/IISS, a gdy dostępna jest nowsza obserwacja — z Our World in Data / Correlates of War. Definicje tych zbiorów nie są identyczne: World Bank/IISS uwzględnia także kwalifikowane formacje paramilitarne, a Correlates of War opisuje regularne jednostki wojskowe. Oba wskaźniki wykluczają rezerwy. Dane o rezerwach nie są dodawane jako jedna liczba, ponieważ brak jednolitej, porównywalnej serii dla wszystkich państw.
+Profil państwa i porównanie państw pokazują publiczny wskaźnik personelu w czynnej służbie wraz z rokiem i źródłem. Aplikacja korzysta z szeregu World Bank/IISS, a gdy dostępna jest nowsza obserwacja — z Our World in Data / Correlates of War. Definicje tych zbiorów nie są identyczne: World Bank/IISS uwzględnia także kwalifikowane formacje paramilitarne, a Correlates of War opisuje regularne jednostki wojskowe. Oba wskaźniki wykluczają rezerwy. Rezerwy międzynarodowe są osobnym wskaźnikiem makroekonomicznym z World Bank/IMF (aktywa rezerwowe, w tym złoto, w bieżących USD). Gdy seria łączna jest niedostępna, aplikacja próbuje dodatkowo serię rezerw z wyłączeniem złota; rok i kod wskaźnika są widoczne w profilu.
 
 ## Stabilność danych państw
 
@@ -82,3 +82,9 @@ Profil państwa i porównanie państw pokazują publiczny wskaźnik personelu w 
 - Wyszukiwarka giełdowa najpierw pokazuje szybkie wyniki Yahoo Finance, a duże katalogi tickerów ładuje w tle. Działa też bezpośrednie otwieranie wpisanego symbolu, jeśli katalog nie zwróci nazwy.
 - Dodano panel waluty wykresu. Można wybrać popularny kod lub wpisać własny trzyliterowy kod; przeliczenie wykorzystuje najnowszy dostępny kurs referencyjny Frankfurter/ECB, więc jest orientacyjne, a nie historycznie dopasowane do każdego dnia wykresu.
 - Brakujące serie profilu państwa są uzupełniane równolegle z otwartych źródeł OWID, a częściowe odpowiedzi są odświeżane częściej. Nieznalezione dane nie są zastępowane wymyślonymi wartościami.
+
+
+## Przelicznik walut i porównanie
+
+- Przelicznik ma osobny, responsywny panel z wyraźnym wynikiem, kursem referencyjnym, przyciskiem zamiany walut i tłumaczeniami interfejsu na dostępne języki.
+- W porównaniu kolumna ze znakiem `>` / `<` / `=` znajduje się pomiędzy kolumnami wartości dwóch państw.
