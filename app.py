@@ -634,7 +634,7 @@ def get_sec_tickers():
         if raw_ticker and name:
             # Yahoo Finance używa łącznika dla części symboli klas akcji (np. BRK-B).
             ticker = raw_ticker.replace(".", "-")
-            records.append({"symbol": ticker, "name": name, "exchange": item.get("exchange") or "USA", "country": "USA", "stooq_symbol": ticker.lower() + ".us", "catalog": "SEC"})
+            records.append({"symbol": ticker, "name": name, "exchange": item.get("exchange") or "USA", "country": "USA", "cik": str(item.get("cik") or "").zfill(10), "stooq_symbol": ticker.lower() + ".us", "catalog": "SEC"})
     SEC_TICKERS_CACHE = records
     SEC_TICKERS_CACHE_AT = time.time()
     return records
@@ -774,7 +774,7 @@ def stock_search(query):
         symbol = str(record.get("symbol") or "").strip().upper()
         name = str(record.get("name") or "").strip()
         if symbol and name:
-            unique.setdefault(symbol, {k: record.get(k, "") for k in ("symbol", "name", "exchange", "country", "stooq_symbol")})
+            unique.setdefault(symbol, {k: record.get(k, "") for k in ("symbol", "name", "exchange", "country", "stooq_symbol", "cik")})
     all_records = list(unique.values())
     qnorm = key.strip()
     exact = [r for r in all_records if r["symbol"].casefold() == qnorm]
@@ -786,6 +786,68 @@ def stock_search(query):
     if GLOBAL_TICKERS_CACHE is not None and EXCHANGE_TICKERS_CACHE is not None and SEC_TICKERS_CACHE is not None:
         STOCK_SEARCH_CACHE[key] = (time.time(), results)
     return results
+
+
+
+STOCK_COMPANY_PROFILE_CACHE = {}
+
+
+def stock_company_profile(symbol, name="", exchange="", country=""):
+    """Company identity metadata. Incorporation jurisdiction is only shown when sourced."""
+    symbol = str(symbol or "").strip().upper()[:30]
+    key = symbol
+    cached = STOCK_COMPANY_PROFILE_CACHE.get(key)
+    if cached and time.time() - cached[0] < 86400:
+        profile = dict(cached[1])
+        profile.setdefault("name", name or symbol)
+        profile.setdefault("exchange", exchange)
+        profile.setdefault("market_country", country)
+        return profile
+
+    # Verified issuer/class information from Liberty Global filings and Nasdaq listing.
+    known = {
+        "LBTYB": {"name": "Liberty Global Ltd.", "security_name": "Class B common shares", "incorporation_country": "Bermuda", "exchange": "Nasdaq Global Select Market", "market_country": "United States", "source": "SEC company filings / Nasdaq"},
+        "LBTYA": {"name": "Liberty Global Ltd.", "security_name": "Class A common shares", "incorporation_country": "Bermuda", "exchange": "Nasdaq Global Select Market", "market_country": "United States", "source": "SEC company filings / Nasdaq"},
+        "LBTYK": {"name": "Liberty Global Ltd.", "security_name": "Class C common shares", "incorporation_country": "Bermuda", "exchange": "Nasdaq Global Select Market", "market_country": "United States", "source": "SEC company filings / Nasdaq"},
+    }
+    if symbol in known:
+        profile = dict(known[symbol])
+        STOCK_COMPANY_PROFILE_CACHE[key] = (time.time(), profile)
+        return profile
+
+    cik = ""
+    if SEC_TICKERS_CACHE is None:
+        try:
+            get_sec_tickers()
+        except Exception:
+            pass
+    for record in (SEC_TICKERS_CACHE or []):
+        if str(record.get("symbol", "")).upper() == symbol:
+            cik = str(record.get("cik") or "").zfill(10)
+            name = name or record.get("name") or ""
+            exchange = exchange or record.get("exchange") or ""
+            break
+    incorporation = ""
+    source = ""
+    if cik and cik.isdigit():
+        try:
+            req = Request(f"https://data.sec.gov/submissions/CIK{cik}.json", headers={"User-Agent": "Military and Economy Informations public market-data app contact: support@example.com", "Accept": "application/json"})
+            filing = fetch_json_request(req, timeout=10)
+            incorporation = str(filing.get("stateOfIncorporationDescription") or filing.get("stateOfIncorporation") or "").strip()
+            if incorporation:
+                source = "SEC issuer registration record"
+        except Exception:
+            pass
+    profile = {
+        "name": name or symbol,
+        "security_name": "",
+        "incorporation_country": incorporation,
+        "exchange": exchange or "",
+        "market_country": country or "",
+        "source": source,
+    }
+    STOCK_COMPANY_PROFILE_CACHE[key] = (time.time(), profile)
+    return profile
 
 
 def stock_history(symbol):
@@ -1327,7 +1389,7 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 .auth-cover{position:fixed;inset:0;z-index:1000;background:rgba(3,8,12,.96);display:flex;align-items:center;justify-content:center;padding:18px}
 .auth-card{width:min(440px,100%);background:#101922;border:1px solid #35504f;border-radius:14px;padding:26px;box-shadow:0 20px 70px #0009}
 .auth-card h2{margin:8px 0 6px}.auth-card p{color:#91a2ac;font-size:12px;line-height:1.6}.auth-card input{width:100%;margin:7px 0}.auth-actions{display:flex;gap:8px;margin:12px 0}.auth-actions button{flex:1}.auth-error{color:#ff9b9b;font-size:11px;min-height:18px}.auth-hidden{display:none!important}
-.market-layout{display:grid;grid-template-columns:1fr;gap:14px}.market-workspace{display:grid;grid-template-columns:205px minmax(0,1fr);gap:14px;align-items:start}.market-currency-panel{padding:13px;position:sticky;top:14px}.market-currency-panel b{display:block;color:var(--mint);font:10px 'DM Mono';margin-bottom:10px}.market-currency-panel label{display:block;color:#a8b7c0;font-size:10px;margin:9px 0 5px}.market-currency-panel select,.market-currency-panel input{width:100%;min-width:0}.market-currency-panel button{width:100%;margin-top:8px}.market-main{min-width:0}.market-search{display:flex;gap:8px;margin:16px 0;position:relative}.market-search input{flex:1;min-width:0}.suggestions{position:absolute;top:44px;left:0;right:0;background:#0b141a;border:1px solid #35504f;border-radius:8px;z-index:10;max-height:250px;overflow:auto}.suggestion{padding:10px 12px;border-bottom:1px solid #22313c;cursor:pointer;font-size:12px}.suggestion:hover{background:#19302e}.suggestion small{display:block;color:#81919c;margin-top:3px}.stock-detail{display:none;padding:18px;margin-top:14px}.stock-meta{display:flex;gap:16px;flex-wrap:wrap;color:#91a2ac;font-size:11px;margin:10px 0}.chart-wrap{height:320px;position:relative;margin-top:16px}.chart-wrap canvas{width:100%;height:100%;display:block}.chart-tooltip{position:absolute;z-index:4;pointer-events:none;background:#071018;border:1px solid #69e0bd;border-radius:7px;padding:8px 10px;color:#eaf1f5;font:11px 'DM Mono';line-height:1.55;white-space:nowrap;box-shadow:0 6px 24px #0008}.search-results{display:grid;gap:10px;margin-top:15px}.web-result{padding:13px;border:1px solid var(--line);border-radius:8px;background:#0c151c}.web-result a{color:var(--mint);font-size:13px;font-weight:700}.web-result p{font-size:11px;line-height:1.6;color:#9aabb5;margin:7px 0}.history-list{display:grid;gap:8px;margin-top:12px}.history-row{display:flex;justify-content:space-between;gap:12px;padding:10px;border-bottom:1px solid var(--line);font-size:11px}.history-row small{color:#81919c}.market-disclaimer{font-size:10px;color:#91a2ac;line-height:1.6;margin-top:12px}
+.market-layout{display:grid;grid-template-columns:1fr;gap:14px}.market-workspace{display:grid;grid-template-columns:205px minmax(0,1fr);gap:14px;align-items:start}.market-currency-panel{padding:13px;position:sticky;top:14px}.market-currency-panel b{display:block;color:var(--mint);font:10px 'DM Mono';margin-bottom:10px}.market-currency-panel label{display:block;color:#a8b7c0;font-size:10px;margin:9px 0 5px}.market-currency-panel select,.market-currency-panel input{width:100%;min-width:0}.market-currency-panel button{width:100%;margin-top:8px}.market-main{min-width:0}.market-search{display:flex;gap:8px;margin:16px 0;position:relative}.market-search input{flex:1;min-width:0}.suggestions{position:absolute;top:44px;left:0;right:0;background:#0b141a;border:1px solid #35504f;border-radius:8px;z-index:10;max-height:250px;overflow:auto}.suggestion{padding:10px 12px;border-bottom:1px solid #22313c;cursor:pointer;font-size:12px}.suggestion:hover{background:#19302e}.suggestion small{display:block;color:#81919c;margin-top:3px}.stock-detail{display:none;padding:18px;margin-top:14px}.stock-company-details{display:flex;gap:8px 18px;flex-wrap:wrap;padding:10px 12px;border:1px solid #2b4147;border-radius:8px;background:#0a141b;color:#aabac4;font-size:11px;line-height:1.55}.stock-company-details:empty{display:none}.stock-company-details b{color:#eaf1f5}.stock-meta{display:flex;gap:16px;flex-wrap:wrap;color:#91a2ac;font-size:11px;margin:10px 0}.chart-wrap{height:320px;position:relative;margin-top:16px}.chart-wrap canvas{width:100%;height:100%;display:block}.chart-tooltip{position:absolute;z-index:4;pointer-events:none;background:#071018;border:1px solid #69e0bd;border-radius:7px;padding:8px 10px;color:#eaf1f5;font:11px 'DM Mono';line-height:1.55;white-space:nowrap;box-shadow:0 6px 24px #0008}.search-results{display:grid;gap:10px;margin-top:15px}.web-result{padding:13px;border:1px solid var(--line);border-radius:8px;background:#0c151c}.web-result a{color:var(--mint);font-size:13px;font-weight:700}.web-result p{font-size:11px;line-height:1.6;color:#9aabb5;margin:7px 0}.history-list{display:grid;gap:8px;margin-top:12px}.history-row{display:flex;justify-content:space-between;gap:12px;padding:10px;border-bottom:1px solid var(--line);font-size:11px}.history-row small{color:#81919c}.market-disclaimer{font-size:10px;color:#91a2ac;line-height:1.6;margin-top:12px}
 
 @media(max-width:900px){.shell{grid-template-columns:1fr}.sidebar{display:none!important}.mobile-nav{display:flex!important;position:sticky;top:0;z-index:80;gap:5px;overflow-x:auto;white-space:nowrap;padding:7px 2px 9px;margin:0 0 12px;background:#0b141a;border-bottom:1px solid var(--line);scrollbar-width:thin}.mobile-nav .nav{display:block!important;visibility:visible;flex:0 0 auto;margin:0;padding:10px 12px;font-size:11px;border:1px solid #253a40}.stats{grid-template-columns:repeat(2,1fr)}.economy-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.lower{grid-template-columns:1fr}}
 @media(max-width:600px){main{padding:20px 4%}.hero{padding:22px}.hero h2{font-size:27px}.hero-mark{font-size:28px}.selector{align-items:flex-start;flex-direction:column;gap:12px}.selector select{width:100%}.country-controls,.country-autocomplete{width:100%}.country-controls select{width:100%}.grid,.economy-grid{grid-template-columns:1fr}footer{flex-wrap:wrap;gap:8px}footer span{margin:0}}
@@ -1355,10 +1417,10 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 </style></head><body>
 <div class="shell">
 <aside class="sidebar"><div class="brand">◈ <b>Military and Economy</b><small>INFORMATIONS</small></div>
-<div class="side-label">NAWIGACJA</div><a class="nav active" data-page="dashboard" href="#dashboard">▦ &nbsp; Panel główny</a><a class="nav" data-page="country" href="#country">◎ &nbsp; Profil państwa</a><a class="nav" data-page="comparison" href="#comparison">⇄ &nbsp; Porównanie państw</a><a class="nav" data-page="markets" href="#markets">▥ &nbsp; Giełdy</a><a class="nav" data-page="currency" href="#currency">¤ &nbsp; Waluty</a><a class="nav" data-page="converter" href="#converter">⇄ &nbsp; Currency converter</a><a class="nav" data-page="history" href="#history">◷ &nbsp; Historia</a><a class="nav" data-page="settings" href="#settings">⚙ &nbsp; Ustawienia</a>
+<div class="side-label">NAWIGACJA</div><a class="nav active" data-nav-icon="▦" data-page="dashboard" href="#dashboard">▦ &nbsp; Panel główny</a><a class="nav" data-nav-icon="◎" data-page="country" href="#country">◎ &nbsp; Profil państwa</a><a class="nav" data-nav-icon="⇄" data-page="comparison" href="#comparison">⇄ &nbsp; Porównanie państw</a><a class="nav" data-nav-icon="▥" data-page="markets" href="#markets">▥ &nbsp; Giełdy</a><a class="nav" data-nav-icon="¤" data-page="currency" href="#currency">¤ &nbsp; Waluty</a><a class="nav" data-nav-icon="⇄" data-page="converter" href="#converter">⇄ &nbsp; Currency converter</a><a class="nav" data-nav-icon="◷" data-page="history" href="#history">◷ &nbsp; Historia</a><a class="nav" data-nav-icon="⚙" data-page="settings" href="#settings">⚙ &nbsp; Ustawienia</a>
 <div class="note">● SYSTEM ONLINE<small>Dane publiczne • projekt edukacyjny</small></div></aside>
 <main id="top"><header class="topbar"><div class="top-title"><button type="button" class="gear-button" id="open-settings" title="Ustawienia profilu" aria-label="Ustawienia profilu">⚙</button><div><div class="eyebrow">MILITARY AND ECONOMY INFORMATIONS</div><div id="profile-label" class="muted">Nie zalogowano</div></div></div><div class="top-actions"><button type="button" id="logout-button">WYLOGUJ</button><div class="status">● INTERFEJS GOTOWY</div></div></header>
-<nav class="mobile-nav" aria-label="Nawigacja"><a class="nav active" data-page="dashboard" href="#dashboard">Dashboard</a><a class="nav" data-page="country" href="#country">Country</a><a class="nav" data-page="comparison" href="#comparison">Compare</a><a class="nav" data-page="markets" href="#markets">Markets</a><a class="nav" data-page="currency" href="#currency">FX</a><a class="nav" data-page="converter" href="#converter">Convert</a><a class="nav" data-page="history" href="#history">History</a><a class="nav" data-page="settings" href="#settings">Settings</a></nav>
+<nav class="mobile-nav" aria-label="Nawigacja"><a class="nav active" data-nav-icon="▦" data-page="dashboard" href="#dashboard">Dashboard</a><a class="nav" data-nav-icon="◎" data-page="country" href="#country">Country</a><a class="nav" data-nav-icon="⇄" data-page="comparison" href="#comparison">Compare</a><a class="nav" data-nav-icon="▥" data-page="markets" href="#markets">Markets</a><a class="nav" data-nav-icon="¤" data-page="currency" href="#currency">FX</a><a class="nav" data-nav-icon="⇄" data-page="converter" href="#converter">Convert</a><a class="nav" data-nav-icon="◷" data-page="history" href="#history">History</a><a class="nav" data-nav-icon="⚙" data-page="settings" href="#settings">Settings</a></nav>
 <div class="page-view active" data-view="dashboard"><section class="hero"><div><div class="eyebrow">GLOBAL COUNTRY EXPLORER</div><h1 style="font-size:clamp(28px,4vw,48px);margin:10px 0 16px">Military &amp; Economy Intelligence</h1><h2>Analizuj państwa.<br><em>Odkrywaj dane.</em></h2><p>Publiczne dane o ludności, gospodarce, wydatkach wojskowych, personelu i ogólnych instytucjach obronnych.</p></div><div class="hero-mark">M&<span>◈</span>E-AI</div></section>
 </div>
 <div class="page-view" data-view="country"><section class="selector panel"><div><div class="eyebrow">OBSZAR ANALIZY</div><h3>Wybierz państwo</h3><span class="muted" id="country-count">Wczytywanie listy państw...</span></div><div class="country-controls"><select id="country"><option value="PL">Polska</option></select><div class="country-autocomplete"><input id="country-search" type="search" autocomplete="off" placeholder="Wpisz nazwę kraju…" aria-label="Wyszukaj kraj"><div id="country-suggestions" class="country-suggestions" hidden></div></div></div></section><section id="overview"><div class="section-head"><div><div class="eyebrow">PUBLIC DATA OVERVIEW</div><h3 id="country-title">Polska</h3><span class="muted" id="country-data-status">Wczytywanie danych…</span><button id="country-refresh" type="button" style="margin-top:7px">ODŚWIEŻ DANE</button></div><span class="live">● WORLD BANK</span></div>
@@ -1389,7 +1451,7 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 <p class="desc">Wyszukuj około 49 tys. spółek z ponad 80 giełd i około 97 krajów, a także dodatkowe wpisy z katalogów Nasdaq Trader i SEC. Wykresy pokazują dostępne historyczne notowania dzienne.</p>
 <div class="market-workspace"><aside class="market-currency-panel panel"><b>WALUTA WYKRESU</b><label for="stock-display-currency">Wyświetlaj ceny w</label><select id="stock-display-currency"><option value="AUTO">Waluta notowania</option><option value="PLN">PLN · złoty</option><option value="USD">USD · dolar</option><option value="EUR">EUR · euro</option><option value="GBP">GBP · funt</option><option value="CHF">CHF · frank</option><option value="JPY">JPY · jen</option><option value="CAD">CAD · dolar kanadyjski</option><option value="AUD">AUD · dolar australijski</option><option value="CNY">CNY · yuan</option></select><label for="stock-display-currency-manual">Lub wpisz kod ręcznie</label><input id="stock-display-currency-manual" maxlength="3" placeholder="np. SEK"><button id="stock-currency-apply" type="button">ZASTOSUJ WALUTĘ</button><div id="stock-currency-status" class="muted">Waluta notowania jest używana domyślnie.</div><p class="market-disclaimer">Przeliczenie jest orientacyjne według dostępnego kursu referencyjnego. Nie zmienia ceny rynkowej akcji.</p></aside><div class="market-main"><div class="market-search"><input id="stock-query" autocomplete="off" placeholder="Wpisz nazwę firmy lub ticker, np. Apple / AAPL"><button id="stock-search-button" type="button">SZUKAJ</button><div id="stock-suggestions" class="suggestions" hidden></div></div>
 <div id="stock-status" class="muted">Wyszukiwarka międzynarodowa + globalny katalog ok. 49 tys. spółek z ponad 80 giełd, katalogi Nasdaq, NYSE i SEC. Bez płatnego klucza API.</div>
-<div id="stock-detail" class="stock-detail panel"><div class="section-head"><div><div class="eyebrow">PROFIL SPÓŁKI</div><h3 id="stock-title">—</h3></div><span class="live" id="stock-symbol">—</span></div><div class="stock-meta" id="stock-meta"></div><div class="chart-wrap"><canvas id="stock-chart" aria-label="Wykres historycznych cen akcji"></canvas><div id="stock-tooltip" class="chart-tooltip" hidden></div></div><div id="stock-chart-note" class="market-disclaimer"></div></div>
+<div id="stock-detail" class="stock-detail panel"><div class="section-head"><div><div class="eyebrow">PROFIL SPÓŁKI</div><h3 id="stock-title">—</h3></div><span class="live" id="stock-symbol">—</span></div><div class="stock-meta" id="stock-meta"></div><div class="stock-company-details" id="stock-company-details"></div><div class="chart-wrap"><canvas id="stock-chart" aria-label="Wykres historycznych cen akcji"></canvas><div id="stock-tooltip" class="chart-tooltip" hidden></div></div><div id="stock-chart-note" class="market-disclaimer"></div></div>
 <div class="market-filter"><label for="stock-movers-country">Country / market for gainers and losers</label><input id="stock-movers-country" value="US" maxlength="30" placeholder="US, Poland, Germany…"><button id="stock-movers-filter" type="button">UPDATE MARKET</button></div><div class="market-panels"><div class="mover-list"><b>Największe wzrosty na rynku</b><div id="stock-gainers" class="muted">Pobieranie…</div></div><div class="mover-list"><b>Największe spadki na rynku</b><div id="stock-losers" class="muted">Pobieranie…</div></div></div><p class="market-disclaimer">Ranking wzrostów i spadków bazuje na rzeczywistych dziennych zmianach kursów (kurs względem poprzedniego zamknięcia), niezależnie od wyszukiwań użytkowników. Dostępny bezpłatny ranking obejmuje rynek USA i może być opóźniony. Ostatnia aktualizacja: <span id="stock-movers-updated">—</span>.</p>
 <p class="market-disclaimer">Wyszukiwarka łączy Yahoo Finance, globalny katalog referencyjny tickerów (około 49 tys. spółek), katalog Nasdaq Trader oraz katalog emitentów SEC. Globalny katalog służy do odnajdywania nazw i symboli — nie dostarcza cen. Wykres pojawi się tylko wtedy, gdy dostawca notowań udostępnia historię dla danego symbolu. Dane rynkowe mogą być opóźnione i nie są gwarantowane jako czasu rzeczywistego.</p>
 </div></div>
@@ -1488,6 +1550,40 @@ addUI('Currency converter',['Currency converter','Währungsrechner','Conversor d
 addUI('CURRENCY TOOLS',['CURRENCY TOOLS','WÄHRUNGSWERKZEUGE','HERRAMIENTAS DE DIVISAS','货币工具','OUTILS DE DEVISES','FERRAMENTAS DE MOEDA','ВАЛЮТНЫЕ ИНСТРУМЕНТЫ','通貨ツール','STRUMENTI VALUTA','أدوات العملات']);
 addUI('Convert amounts between currencies using the latest available reference exchange rate.',['Convert amounts between currencies using the latest available reference exchange rate.','Beträge mit dem neuesten verfügbaren Referenzwechselkurs umrechnen.','Convierte importes con el último tipo de cambio de referencia disponible.','使用最新可用参考汇率进行货币换算。','Convertissez des montants avec le dernier taux de référence disponible.','Converta valores usando a taxa de referência mais recente disponível.','Переводите суммы по последнему доступному справочному курсу.','最新の参考為替レートで金額を換算します。','Converti gli importi usando l’ultimo tasso di riferimento disponibile.','حوّل المبالغ باستخدام أحدث سعر صرف مرجعي متاح.']);
 addUI('Amount',['Amount','Betrag','Importe','金额','Montant','Valor','Сумма','金額','Importo','المبلغ']);
+
+addUI('GLOBAL EQUITY MARKETS',['GLOBAL EQUITY MARKETS','GLOBALE AKTIENMÄRKTE','MERCADOS DE ACCIONES GLOBALES','全球股票市场','MARCHÉS ACTIONS MONDIAUX','MERCADOS DE AÇÕES GLOBAIS','МИРОВЫЕ ФОНДОВЫЕ РЫНКИ','世界株式市場','MERCATI AZIONARI GLOBALI','أسواق الأسهم العالمية']);
+addUI('Giełdy i notowania spółek',['Stock markets and company quotes','Börsen und Aktienkurse','Mercados bursátiles y cotizaciones','股票市场与公司报价','Marchés boursiers et cours des sociétés','Mercados de ações e cotações','Фондовые рынки и котировки компаний','株式市場と企業株価','Mercati azionari e quotazioni','أسواق الأسهم وأسعار الشركات']);
+addUI('WALUTA WYKRESU',['CHART CURRENCY','CHART-WÄHRUNG','DIVISA DEL GRÁFICO','图表货币','DEVISE DU GRAPHIQUE','MOEDA DO GRÁFICO','ВАЛЮТА ГРАФИКА','チャート通貨','VALUTA DEL GRAFICO','عملة الرسم البياني']);
+addUI('Wyświetlaj ceny w',['Display prices in','Preise anzeigen in','Mostrar precios en','价格显示为','Afficher les prix en','Exibir preços em','Показывать цены в','価格表示通貨','Mostra prezzi in','عرض الأسعار بـ']);
+addUI('Waluta notowania',['Quote currency','Notierungswährung','Divisa de cotización','报价货币','Devise de cotation','Moeda de cotação','Валюта котировки','取引通貨','Valuta di quotazione','عملة التداول']);
+addUI('ZASTOSUJ WALUTĘ',['APPLY CURRENCY','WÄHRUNG ANWENDEN','APLICAR DIVISA','应用货币','APPLIQUER LA DEVISE','APLICAR MOEDA','ПРИМЕНИТЬ ВАЛЮТУ','通貨を適用','APPLICA VALUTA','تطبيق العملة']);
+addUI('Waluta notowania jest używana domyślnie.',['The listing currency is used by default.','Standardmäßig wird die Notierungswährung verwendet.','Se utiliza la divisa de cotización de forma predeterminada.','默认使用上市货币。','La devise de cotation est utilisée par défaut.','A moeda de cotação é usada por padrão.','По умолчанию используется валюта котировки.','デフォルトでは取引通貨を使用します。','La valuta di quotazione è usata per impostazione predefinita.','يتم استخدام عملة التداول افتراضياً.']);
+addUI('Country / market for gainers and losers',['Country / market for gainers and losers','Land / Markt für Gewinner und Verlierer','País / mercado para subidas y bajadas','涨跌榜国家 / 市场','Pays / marché des hausses et baisses','País / mercado para altas e baixas','Страна / рынок для лидеров роста и падения','上昇・下落銘柄の国 / 市場','Paese / mercato per rialzi e ribassi','الدولة / السوق لقوائم الارتفاع والانخفاض']);
+addUI('UPDATE MARKET',['UPDATE MARKET','MARKT AKTUALISIEREN','ACTUALIZAR MERCADO','更新市场','ACTUALISER LE MARCHÉ','ATUALIZAR MERCADO','ОБНОВИТЬ РЫНОК','市場を更新','AGGIORNA MERCATO','تحديث السوق']);
+addUI('Największe wzrosty na rynku',['Top market gainers','Größte Kursgewinner','Mayores subidas del mercado','市场涨幅最大','Plus fortes hausses du marché','Maiores altas do mercado','Лидеры роста рынка','市場の上昇率上位','Maggiori rialzi di mercato','أكبر الارتفاعات في السوق']);
+addUI('Największe spadki na rynku',['Top market losers','Größte Kursverlierer','Mayores caídas del mercado','市场跌幅最大','Plus fortes baisses du marché','Maiores quedas do mercado','Лидеры падения рынка','市場の下落率上位','Maggiori ribassi di mercato','أكبر الانخفاضات في السوق']);
+addUI('PROFIL SPÓŁKI',['COMPANY PROFILE','UNTERNEHMENSPROFIL','PERFIL DE LA EMPRESA','公司简介','PROFIL DE LA SOCIÉTÉ','PERFIL DA EMPRESA','ПРОФИЛЬ КОМПАНИИ','企業プロフィール','PROFILO AZIENDALE','ملف الشركة']);
+
+
+addUI('Wyszukiwanie spółek…',['Searching companies…','Suche nach Unternehmen…','Buscando empresas…','正在搜索公司…','Recherche des entreprises…','Pesquisando empresas…','Поиск компаний…','企業を検索中…','Ricerca aziende…','جارٍ البحث عن الشركات…']);
+addUI('Błąd wyszukiwania',['Search error','Suchfehler','Error de búsqueda','搜索错误','Erreur de recherche','Erro de pesquisa','Ошибка поиска','検索エラー','Errore di ricerca','خطأ في البحث']);
+addUI('Znaleziono wyniki wyszukiwania. Wybierz firmę.',['Search results found. Select a company.','Suchergebnisse gefunden. Wähle ein Unternehmen.','Se encontraron resultados. Selecciona una empresa.','已找到搜索结果。请选择公司。','Résultats trouvés. Sélectionnez une entreprise.','Resultados encontrados. Selecione uma empresa.','Найдены результаты. Выберите компанию.','検索結果が見つかりました。会社を選択してください。','Risultati trovati. Seleziona un’azienda.','تم العثور على نتائج. اختر شركة.']);
+addUI('Sprawdzam ticker bezpośrednio…',['Trying the ticker directly…','Ticker wird direkt geprüft…','Probando el ticker directamente…','正在直接尝试该股票代码…','Vérification directe du symbole…','Verificando o ticker diretamente…','Проверяю тикер напрямую…','ティッカーを直接確認中…','Verifica diretta del ticker…','جارٍ التحقق من الرمز مباشرةً…']);
+addUI('Nie znaleziono firmy w katalogu. Spróbuj wpisać ticker.',['No company found in the directory. Try entering its ticker.','Kein Unternehmen im Verzeichnis gefunden. Gib den Ticker ein.','No se encontró la empresa. Prueba con su ticker.','目录中未找到公司。请尝试输入股票代码。','Entreprise introuvable dans le répertoire. Essayez son symbole.','Empresa não encontrada no diretório. Tente inserir o ticker.','Компания не найдена в каталоге. Попробуйте ввести тикер.','カタログに会社が見つかりません。ティッカーを入力してください。','Azienda non trovata nel catalogo. Prova a inserire il ticker.','لم يتم العثور على الشركة في الدليل. جرّب إدخال رمزها.']);
+addUI('Katalog chwilowo niedostępny — sprawdzam ticker bezpośrednio…',['Directory temporarily unavailable — trying the ticker directly…','Verzeichnis vorübergehend nicht verfügbar — Ticker wird direkt geprüft…','Directorio temporalmente no disponible: probando el ticker…','目录暂时不可用，正在直接尝试股票代码…','Répertoire temporairement indisponible — vérification directe du symbole…','Diretório temporariamente indisponível — verificando o ticker diretamente…','Каталог временно недоступен — проверяю тикер напрямую…','カタログが一時的に利用できません。ティッカーを直接確認中…','Catalogo temporaneamente non disponibile — verifica diretta del ticker…','الدليل غير متاح مؤقتاً — جارٍ التحقق من الرمز مباشرةً…']);
+addUI('Wyszukiwanie jest chwilowo niedostępne.',['Search is temporarily unavailable.','Die Suche ist vorübergehend nicht verfügbar.','La búsqueda no está disponible temporalmente.','搜索暂时不可用。','La recherche est temporairement indisponible.','A pesquisa está temporariamente indisponível.','Поиск временно недоступен.','検索は一時的に利用できません。','La ricerca è temporaneamente non disponibile.','البحث غير متاح مؤقتاً.']);
+addUI('Dane spółki',['Company information','Unternehmensdaten','Datos de la empresa','公司信息','Informations sur la société','Informações da empresa','Данные компании','企業情報','Dati aziendali','معلومات الشركة']);
+addUI('Pobieranie danych spółki…',['Loading company details…','Unternehmensdaten werden geladen…','Cargando datos de la empresa…','正在加载公司信息…','Chargement des informations sur la société…','Carregando dados da empresa…','Загрузка данных компании…','企業情報を読み込み中…','Caricamento dati aziendali…','جارٍ تحميل بيانات الشركة…']);
+addUI('Company',['Company','Unternehmen','Empresa','公司','Société','Empresa','Компания','会社','Azienda','الشركة']);
+addUI('Share class',['Share class','Aktiengattung','Clase de acciones','股票类别','Catégorie d’actions','Classe de ações','Класс акций','株式クラス','Classe di azioni','فئة الأسهم']);
+addUI('Registered in',['Registered in','Eingetragen in','Registrada en','注册地','Immatriculée aux','Registrada em','Зарегистрирована в','登記地','Registrata in','مسجلة في']);
+addUI('Listing market',['Listing market','Börsenmarkt','Mercado de cotización','上市市场','Marché de cotation','Mercado de listagem','Рынок листинга','上場市場','Mercato di quotazione','سوق الإدراج']);
+addUI('Market country',['Market country','Marktland','País del mercado','市场国家','Pays du marché','País do mercado','Страна рынка','市場の国','Paese del mercato','بلد السوق']);
+addUI('Data source',['Data source','Datenquelle','Fuente de datos','数据来源','Source des données','Fonte de dados','Источник данных','データソース','Fonte dei dati','مصدر البيانات']);
+addUI('Brak potwierdzonej informacji',['No verified information available','Keine bestätigte Information verfügbar','No hay información verificada disponible','没有经过核实的信息','Aucune information vérifiée disponible','Não há informação verificada disponível','Нет подтверждённой информации','確認済み情報はありません','Nessuna informazione verificata disponibile','لا تتوفر معلومات مؤكدة']);
+UI_TEXT['Company'].pl='Spółka';UI_TEXT['Share class'].pl='Klasa akcji';UI_TEXT['Registered in'].pl='Zarejestrowana w';UI_TEXT['Listing market'].pl='Rynek notowania';UI_TEXT['Market country'].pl='Kraj rynku';UI_TEXT['Data source'].pl='Źródło danych';UI_TEXT['Brak potwierdzonej informacji'].pl='Brak potwierdzonej informacji';UI_TEXT['Pobieranie danych spółki…'].pl='Pobieranie danych spółki…';UI_TEXT['Szczegóły rejestracji nie są dostępne w źródle.'].pl='Źródło nie udostępnia szczegółów rejestracji.';
+addUI('Szczegóły rejestracji nie są dostępne w źródle.',['Registration details are not available in the source.','Registrierungsdetails sind in der Quelle nicht verfügbar.','Los datos de registro no están disponibles en la fuente.','来源中没有注册详情。','Les détails d’immatriculation ne sont pas disponibles dans la source.','Os detalhes de registro não estão disponíveis na fonte.','Сведения о регистрации отсутствуют в источнике.','登録情報はソースにありません。','I dettagli di registrazione non sono disponibili nella fonte.','تفاصيل التسجيل غير متاحة في المصدر.']);
+
 addUI('From currency',['From currency','Ausgangswährung','Moneda de origen','原币种','Devise source','Moeda de origem','Исходная валюта','変換元通貨','Valuta di origine','العملة المصدر']);
 addUI('To currency',['To currency','Zielwährung','Moneda de destino','目标货币','Devise cible','Moeda de destino','Целевая валюта','変換先通貨','Valuta di destinazione','العملة الهدف']);
 addUI('CONVERT',['CONVERT','UMRECHNEN','CONVERTIR','兑换','CONVERTIR','CONVERTER','КОНВЕРТИРОВАТЬ','換算','CONVERTI','تحويل']);
@@ -1618,7 +1714,20 @@ addUI('Projekt edukacyjny • dane mogą być niepełne lub opóźnione',['Educa
 function setLocalizedPlaceholders(){const p={pl:['Wpisz nazwę firmy lub ticker, np. Apple / AAPL','Czego mam poszukać w internecie?','Zapytaj M&E-AI o dane lub informacje...'],en:['Enter company name or ticker, e.g. Apple / AAPL','What should I search for on the web?','Ask M&E-AI about data or information...'],de:['Firmennamen oder Ticker eingeben, z. B. Apple / AAPL','Wonach soll ich im Internet suchen?','Frage M&E-AI nach Daten oder Informationen...'],es:['Escribe el nombre o símbolo, p. ej. Apple / AAPL','¿Qué debo buscar en internet?','Pregunta a M&E-AI sobre datos o información...'],zh:['输入公司名称或股票代码，例如 Apple / AAPL','你想在网上搜索什么？','向 M&E-AI 询问数据或信息…'],fr:['Saisissez le nom ou le symbole, ex. Apple / AAPL','Que dois-je rechercher sur Internet ?','Demandez des données ou des informations à M&E-AI…'],pt:['Digite o nome ou ticker, ex. Apple / AAPL','O que devo pesquisar na internet?','Pergunte ao M&E-AI sobre dados ou informações…'],ru:['Введите название компании или тикер, например Apple / AAPL','Что искать в интернете?','Спросите M&E-AI о данных или информации…'],ja:['会社名またはティッカーを入力（例：Apple / AAPL）','ウェブで何を検索しますか？','データや情報について M&E-AI に質問…'],it:['Inserisci nome o ticker, es. Apple / AAPL','Che cosa devo cercare sul web?','Chiedi a M&E-AI dati o informazioni…'],ar:['أدخل اسم الشركة أو رمزها، مثل Apple / AAPL','ما الذي تريد البحث عنه على الإنترنت؟','اسأل M&E-AI عن البيانات أو المعلومات…']};const a=p[currentLanguage]||p.pl;$('stock-query').placeholder=a[0];$('question').placeholder=a[2];const counterNames={pl:'Np. PlayStation 5 Slim 1 TB',en:'E.g. PlayStation 5 Slim 1 TB',de:'Z. B. PlayStation 5 Slim 1 TB',es:'P. ej. PlayStation 5 Slim 1 TB',zh:'例如 PlayStation 5 Slim 1 TB',fr:'Ex. PlayStation 5 Slim 1 TB',pt:'Ex.: PlayStation 5 Slim 1 TB',ru:'Напр. PlayStation 5 Slim 1 TB',ja:'例：PlayStation 5 Slim 1 TB',it:'Es. PlayStation 5 Slim 1 TB',ar:'مثال: PlayStation 5 Slim 1 TB'};$('counter-name').placeholder=counterNames[currentLanguage]||counterNames.pl;const fx=currentLanguage==='en'?['Base currency or country','Target currency or country']:currentLanguage==='de'?['Basiswährung oder Land','Zielwährung oder Land']:['Waluta lub kraj bazowy','Waluta lub kraj docelowy'];$('currency-base-search').placeholder=fx[0];$('currency-quote-search').placeholder=fx[1];const cp={pl:['Wpisz nazwę państwa, np. Polska','Wpisz nazwę państwa, np. Niemcy'],en:['Type a country, e.g. Poland','Type a country, e.g. Germany'],de:['Land eingeben, z. B. Polen','Land eingeben, z. B. Deutschland'],es:['Escribe un país, p. ej. Polonia','Escribe un país, p. ej. Alemania'],zh:['输入国家，例如波兰','输入国家，例如德国'],fr:['Saisissez un pays, ex. Pologne','Saisissez un pays, ex. Allemagne'],pt:['Digite um país, ex. Polônia','Digite um país, ex. Alemanha'],ru:['Введите страну, например Польша','Введите страну, например Германия'],ja:['国名を入力（例：ポーランド）','国名を入力（例：ドイツ）'],it:['Inserisci un paese, es. Polonia','Inserisci un paese, es. Germania'],ar:['أدخل دولة، مثل بولندا','أدخل دولة، مثل ألمانيا']};const c=cp[currentLanguage]||cp.pl;$('compare-country-a-search').placeholder=c[0];$('compare-country-b-search').placeholder=c[1];}
 let currentLanguage=localStorage.getItem('mai-language')||'en';
 function tr(text){return (UI_TEXT[text]&&UI_TEXT[text][currentLanguage])||text;}
+function localizeCountryName(value){const codes={'Bermuda':'BM','United States':'US','United Kingdom':'GB','Germany':'DE','France':'FR','Poland':'PL','Japan':'JP','China':'CN','Canada':'CA','Australia':'AU','Netherlands':'NL','Switzerland':'CH','Ireland':'IE','Luxembourg':'LU','Singapore':'SG','Cayman Islands':'KY','Jersey':'JE','Guernsey':'GG','Isle of Man':'IM'};const code=codes[value];if(code){try{return new Intl.DisplayNames([currentLanguage],{type:'region'}).of(code)||value;}catch(e){}}return value;}
 function applyLanguage(lang){currentLanguage=LANGUAGE_NAMES[lang]?lang:'en';localStorage.setItem('mai-language',currentLanguage);$('language-select').value=currentLanguage;if($('language-select-modal'))$('language-select-modal').value=currentLanguage;document.documentElement.lang=currentLanguage;document.documentElement.dir=currentLanguage==='ar'?'rtl':'ltr';
+ const navLabels={
+  dashboard:{pl:'Panel główny',en:'Dashboard',de:'Übersicht',es:'Panel principal',zh:'主面板',fr:'Tableau de bord',pt:'Painel principal',ru:'Главная',ja:'ダッシュボード',it:'Pannello principale',ar:'لوحة التحكم'},
+  country:{pl:'Profil państwa',en:'Country profile',de:'Länderprofil',es:'Perfil del país',zh:'国家概况',fr:'Profil du pays',pt:'Perfil do país',ru:'Профиль страны',ja:'国のプロフィール',it:'Profilo del paese',ar:'ملف الدولة'},
+  comparison:{pl:'Porównanie państw',en:'Country comparison',de:'Ländervergleich',es:'Comparación de países',zh:'国家比较',fr:'Comparaison des pays',pt:'Comparação de países',ru:'Сравнение стран',ja:'国の比較',it:'Confronto tra paesi',ar:'مقارنة الدول'},
+  markets:{pl:'Giełdy',en:'Stock markets',de:'Börsen',es:'Mercados bursátiles',zh:'股票市场',fr:'Marchés boursiers',pt:'Mercados de ações',ru:'Фондовые рынки',ja:'株式市場',it:'Mercati azionari',ar:'أسواق الأسهم'},
+  currency:{pl:'Waluty',en:'Currencies',de:'Währungen',es:'Divisas',zh:'货币',fr:'Devises',pt:'Moedas',ru:'Валюты',ja:'通貨',it:'Valute',ar:'العملات'},
+  converter:{pl:'Przelicznik walut',en:'Currency converter',de:'Währungsrechner',es:'Conversor de divisas',zh:'货币转换器',fr:'Convertisseur de devises',pt:'Conversor de moedas',ru:'Конвертер валют',ja:'通貨換算',it:'Convertitore di valuta',ar:'محول العملات'},
+  history:{pl:'Historia',en:'History',de:'Verlauf',es:'Historial',zh:'历史记录',fr:'Historique',pt:'Histórico',ru:'История',ja:'履歴',it:'Cronologia',ar:'السجل'},
+  settings:{pl:'Ustawienia',en:'Settings',de:'Einstellungen',es:'Configuración',zh:'设置',fr:'Paramètres',pt:'Configurações',ru:'Настройки',ja:'設定',it:'Impostazioni',ar:'الإعدادات'}
+ };
+ document.querySelectorAll('.nav[data-page]').forEach(a=>{const key=a.dataset.page;const icon=a.dataset.navIcon||'';a.textContent=(icon?icon+'  ':'')+((navLabels[key]&&navLabels[key][currentLanguage])||navLabels[key]?.en||key);});
+ const navHeading=document.querySelector('.sidebar .side-label');if(navHeading)navHeading.textContent=({pl:'NAWIGACJA',en:'NAVIGATION',de:'NAVIGATION',es:'NAVEGACIÓN',zh:'导航',fr:'NAVIGATION',pt:'NAVEGAÇÃO',ru:'НАВИГАЦИЯ',ja:'ナビゲーション',it:'NAVIGAZIONE',ar:'التنقل'})[currentLanguage]||'NAVIGATION';
  const walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);let node;while(node=walker.nextNode()){if(node.__maiOriginalText===undefined)node.__maiOriginalText=node.nodeValue;const raw=node.__maiOriginalText,trimmed=raw.trim();if(UI_TEXT[trimmed])node.nodeValue=raw.replace(trimmed,tr(trimmed));}
  $('country-search').placeholder=tr('Wpisz nazwę kraju…');$('country-search').setAttribute('aria-label',tr('Wyszukaj kraj'));setLocalizedPlaceholders();renderCountryOptions();fillCompareCountries();if(document.querySelector('.page-view[data-view="country"].active'))loadCountry();if(document.querySelector('.page-view[data-view="comparison"].active'))loadComparison();
 }
@@ -1834,7 +1943,7 @@ loadCountries().then(loadCountry);
 let stockTimer=null, activeStock=null, stockSearchToken=0, stockDisplayCurrency='AUTO';
 $('stock-query').addEventListener('input',()=>{stockSearchToken++;clearTimeout(stockTimer);const q=$('stock-query').value.trim();if(q.length<2){$('stock-suggestions').hidden=true;return;}stockTimer=setTimeout(()=>searchStocks(q,false),300);});
 $('stock-search-button').addEventListener('click',()=>searchStocks($('stock-query').value,true));$('stock-query').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();const q=$('stock-query').value.trim();if(/^[A-Za-z0-9.^_-]{1,20}$/.test(q))openStock({symbol:q.toUpperCase(),name:q.toUpperCase(),exchange:'Manually entered ticker',country:''});else searchStocks(q,true);}});
-async function searchStocks(q,openFirst){q=(q||'').trim();if(q.length<2)return;const token=++stockSearchToken;$('stock-status').textContent='Wyszukiwanie spółek…';try{const r=await fetch('/api/stocks/search?q='+encodeURIComponent(q));const d=await r.json();if(token!==stockSearchToken)return;if(!r.ok)throw Error(d.error||'Błąd wyszukiwania');const box=$('stock-suggestions');box.innerHTML='';(d.results||[]).forEach(item=>{const el=document.createElement('div');el.className='suggestion';const name=document.createElement('b');name.textContent=item.name+' ('+item.symbol+')';const meta=document.createElement('small');meta.textContent=[item.exchange,item.country].filter(Boolean).join(' · ');el.append(name,meta);el.addEventListener('click',()=>openStock(item));box.appendChild(el);});box.hidden=!(d.results||[]).length;$('stock-status').textContent=d.results?.length?'Znaleziono '+d.results.length+' wyników. Wybierz firmę.':'Brak dopasowania w katalogu nazw. Możesz otworzyć ticker bezpośrednio.';if(openFirst){if(d.results?.length)openStock(d.results[0]);else if(/^[A-Za-z0-9.^_-]{1,20}$/.test(q))openStock({symbol:q.toUpperCase(),name:q.toUpperCase(),exchange:'Ticker wpisany ręcznie',country:''});}}catch(e){if(token===stockSearchToken){$('stock-status').textContent=e.message+' — you can still open a ticker directly.';if(openFirst&&/^[A-Za-z0-9.^_-]{1,20}$/.test(q))openStock({symbol:q.toUpperCase(),name:q.toUpperCase(),exchange:'Manually entered ticker',country:''});}}}
+async function searchStocks(q,openFirst){q=(q||'').trim();if(q.length<2)return;const token=++stockSearchToken;$('stock-status').textContent=tr('Wyszukiwanie spółek…');try{const r=await fetch('/api/stocks/search?q='+encodeURIComponent(q));const d=await r.json();if(token!==stockSearchToken)return;if(!r.ok)throw Error(d.error||tr('Błąd wyszukiwania'));const box=$('stock-suggestions');box.innerHTML='';(d.results||[]).forEach(item=>{const el=document.createElement('div');el.className='suggestion';const name=document.createElement('b');name.textContent=item.name+' ('+item.symbol+')';const meta=document.createElement('small');meta.textContent=[item.exchange,item.country].filter(Boolean).join(' · ');el.append(name,meta);el.addEventListener('click',()=>openStock(item));box.appendChild(el);});box.hidden=!(d.results||[]).length;const tickerLike=/^[A-Za-z0-9.^_-]{1,20}$/.test(q)&&(openFirst||/^[A-Z0-9.^_-]+$/.test(q)||/[0-9.^_-]/.test(q));if(d.results?.length){$('stock-status').textContent=tr('Znaleziono wyniki wyszukiwania. Wybierz firmę.');if(openFirst)openStock(d.results[0]);}else if(tickerLike){$('stock-status').textContent=tr('Sprawdzam ticker bezpośrednio…');if(openFirst||q===q.toUpperCase())openStock({symbol:q.toUpperCase(),name:q.toUpperCase(),exchange:'',country:''});}else{$('stock-status').textContent=tr('Nie znaleziono firmy w katalogu. Spróbuj wpisać ticker.');}}catch(e){if(token===stockSearchToken){const tickerLike=/^[A-Za-z0-9.^_-]{1,20}$/.test(q)&&(openFirst||/^[A-Z0-9.^_-]+$/.test(q)||/[0-9.^_-]/.test(q));$('stock-status').textContent=tickerLike?tr('Katalog chwilowo niedostępny — sprawdzam ticker bezpośrednio…'):tr('Wyszukiwanie jest chwilowo niedostępne.');if(tickerLike&&(openFirst||q===q.toUpperCase()))openStock({symbol:q.toUpperCase(),name:q.toUpperCase(),exchange:'',country:''});}}}
 let activeStockPoints=[],activeStockDisplayPoints=[],stockOriginalCurrency='';
 async function applyStockCurrency(){
  const typed=($('stock-display-currency-manual').value||'').trim().toUpperCase();const selected=typed||$('stock-display-currency').value;stockDisplayCurrency=selected||'AUTO';
@@ -1857,8 +1966,13 @@ async function openStock(item){
  const marketMain=marketsRoot.querySelector('.market-main');if(detail.parentElement!==marketMain)marketMain.insertBefore(detail, marketMain.querySelector('.market-panels'));
  $('stock-title').textContent=item.name;
  $('stock-symbol').textContent=item.symbol;
- $('stock-meta').textContent=[item.exchange,item.country].filter(Boolean).join(' · ')||'Szczegóły spółki';
- $('stock-chart-note').textContent='Pobieranie historii…';
+ $('stock-meta').textContent=[item.exchange,item.country].filter(Boolean).join(' · ')||tr('Dane spółki');
+ $('stock-company-details').textContent=tr('Pobieranie danych spółki…');
+ fetch('/api/stocks/company?symbol='+encodeURIComponent(item.symbol)+'&name='+encodeURIComponent(item.name||'')+'&exchange='+encodeURIComponent(item.exchange||'')+'&country='+encodeURIComponent(item.country||''))
+  .then(response=>response.ok?response.json():Promise.reject(new Error('profile')))
+  .then(profile=>{if(activeStock!==item)return;const box=$('stock-company-details');box.innerHTML='';const add=(label,value)=>{const span=document.createElement('span');const strong=document.createElement('b');strong.textContent=label+': ';span.append(strong,document.createTextNode(value||tr('Brak potwierdzonej informacji')));box.appendChild(span);};add(tr('Company'),profile.name||item.name||item.symbol);if(profile.security_name)add(tr('Share class'),profile.security_name);add(tr('Registered in'),profile.incorporation_country?localizeCountryName(profile.incorporation_country):'');add(tr('Listing market'),profile.exchange||item.exchange||'');if(profile.market_country)add(tr('Market country'),localizeCountryName(profile.market_country));if(profile.source)add(tr('Data source'),profile.source);})
+  .catch(()=>{$('stock-company-details').textContent=tr('Szczegóły rejestracji nie są dostępne w źródle.');});
+ $('stock-chart-note').textContent=tr('Pobieranie historii…');
  activeStockPoints=[];activeStockDisplayPoints=[];
  drawStockChart([], true);
  try{
@@ -2243,6 +2357,22 @@ class MilitaryAIHandler(BaseHTTPRequestHandler):
                 results = stock_search(query)
                 if user: save_history(user, "Giełda", query)
                 json_response(self, {"results": results})
+            except Exception as exc:
+                json_response(self, {"error": str(exc)}, 503)
+            return
+        if parsed.path == "/api/stocks/company":
+            symbol = params.get("symbol", [""])[0].strip()
+            if not re.fullmatch(r"[A-Za-z0-9.\-_^]{1,30}", symbol):
+                json_response(self, {"error": "Invalid ticker symbol."}, 400)
+                return
+            try:
+                profile = stock_company_profile(
+                    symbol,
+                    params.get("name", [""])[0],
+                    params.get("exchange", [""])[0],
+                    params.get("country", [""])[0],
+                )
+                json_response(self, profile)
             except Exception as exc:
                 json_response(self, {"error": str(exc)}, 503)
             return

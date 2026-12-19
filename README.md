@@ -88,3 +88,11 @@ Profil państwa i porównanie państw pokazują publiczny wskaźnik personelu w 
 
 - Przelicznik ma osobny, responsywny panel z wyraźnym wynikiem, kursem referencyjnym, przyciskiem zamiany walut i tłumaczeniami interfejsu na dostępne języki.
 - W porównaniu kolumna ze znakiem `>` / `<` / `=` znajduje się pomiędzy kolumnami wartości dwóch państw.
+
+
+## Aktualizacja giełdy i języków (19.12.2026)
+- Nazwy wszystkich głównych zakładek w nawigacji bocznej i mobilnej są przełączane zgodnie z językiem wybranym w ustawieniach (PL, EN, DE, ES, ZH, FR, PT, RU, JA, IT, AR).
+- Wyszukiwanie giełdowe nie wyświetla komunikatu o braku dopasowania, gdy wpisany został ticker możliwy do sprawdzenia bezpośrednio; próbuje otworzyć wykres po symbolu.
+- Profil spółki pokazuje pełną nazwę emitenta, klasę akcji, rynek notowania oraz kraj rejestracji, jeśli informacja jest potwierdzona w źródle. Nie utożsamia kraju notowania z krajem rejestracji.
+- Dodano endpoint `/api/stocks/company` do pobierania danych o emitencie. Dla LBTYA/LBTYB/LBTYK nazwa emitenta to Liberty Global Ltd., akcje są notowane na Nasdaq, a spółka jest zarejestrowana na Bermudach.
+- Dla innych tickerów kraj rejestracji jest pokazywany tylko wtedy, gdy jest dostępny w danych emitenta SEC; w przeciwnym razie interfejs nie zgaduje.
