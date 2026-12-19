@@ -1,17 +1,21 @@
-# Military and Economy Informations — performance fix
-
-This update reduces work performed immediately after opening the website.
+# Military and Economy Informations — stability fix
 
 ## What changed
-- Removed automatic stock and currency market-mover downloads from initial page load.
-- Market movers now load only after the user opens the Stock Market tab. Login and session checks no longer start a second market-data download in the background.
-- Removed automatic country-profile downloads from the dashboard. The country catalog and profile data load when the Country Profile or Country Comparison tab is opened.
-- Country Profile and Country Comparison still load their data when their respective tabs are selected.
-- Kept the existing account, session, database, stock search, chart, converter, and language code unchanged outside these loading changes.
+- Corrected the visible project heading to **Military and Economy Informations**.
+- Removed the unwanted alternate title "Military & Economy Intelligence".
+- Removed automatic market-mover downloads from startup; market movers load only when the Stock Market tab is opened.
+- Country catalog and country profiles load only when their tabs are opened.
+- Country profiles now use a background task and return a responsive loading state if public data providers are slow. The page retries in the background instead of waiting indefinitely.
+- Removed slow secondary CSV lookups from the country-profile critical path. Primary indicators continue to use World Bank public data.
+- The currency selector uses its built-in currency catalogue immediately; exchange rates are still fetched when the user requests them.
+- Kept the existing account, session, database, charts, converter, comparison and language features.
 
-## Deployment
-Replace the project files in GitHub with the files in this ZIP and let Render deploy the commit. The start command remains `python app.py`.
+## Render deployment
+1. Replace the files in the GitHub repository with the files from this ZIP.
+2. Commit and push the changes.
+3. Wait for Render to finish deploying.
+4. Keep the existing `DATABASE_URL` environment variable unchanged if it points to the database containing your accounts.
+5. The start command remains `python app.py`.
 
-If the site still appears stuck after deployment, check the Render service Logs for database connection errors, worker restarts, or upstream data-provider timeouts. This update prevents several expensive data requests from being launched together on the dashboard, but it cannot make an external data provider respond faster.
-
-- Naprawiono formularz logowania i rejestracji: przełączanie trybu działa od początku, a ukryte pole potwierdzenia hasła nie blokuje logowania.
+## Verification
+Python compilation and JavaScript syntax checks passed. Local HTTP checks passed for the homepage, session endpoint, country catalogue and currency catalogue. Country data can return a loading response while the public data provider is slow; it is not a live Render deployment test.

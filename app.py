@@ -1,4 +1,4 @@
-# M&E-AI — MILITARY & ECONOMY AI
+# Military and Economy Informations
 # Edukacyjny panel publicznych danych o państwach.
 # Uruchom lokalnie: python app.py
 
@@ -91,6 +91,8 @@ COUNTRY_DATA_CACHE = {}
 INDICATOR_VALUE_CACHE = {}
 INDICATOR_FETCH_ERRORS = {}
 DATA_POOL = ThreadPoolExecutor(max_workers=12)
+COUNTRY_REQUEST_POOL = ThreadPoolExecutor(max_workers=4)
+COUNTRY_DATA_JOBS = {}
 # Cache'e katalogów giełdowych i notowań — brakujące wartości były wcześniej
 # inicjalizowane dopiero po pierwszym odwołaniu, co mogło zatrzymać wyszukiwarkę.
 GLOBAL_TICKERS_CACHE = None
@@ -104,9 +106,9 @@ STOCK_CHART_CACHE = {}
 STOCK_CATALOG_LOADING = False
 
 
-def fetch_json(url, timeout=12):
+def fetch_json(url, timeout=6):
     request = Request(url, headers={
-        "User-Agent": "M&E-AI educational public-data app/1.0",
+        "User-Agent": "Military and Economy Informations public-data app/1.0",
         "Accept": "application/json,text/plain,*/*",
     })
     with urlopen(request, timeout=timeout) as response:
@@ -121,7 +123,7 @@ def get_countries():
 
     url = "https://api.worldbank.org/v2/country?" + urlencode({"format": "json", "per_page": 400})
     try:
-        payload = fetch_json(url, timeout=18)
+        payload = fetch_json(url, timeout=4)
         rows = payload[1] if isinstance(payload, list) and len(payload) > 1 and payload[1] else []
         countries = []
         for item in rows:
@@ -143,8 +145,14 @@ def get_countries():
     except (URLError, HTTPError, TimeoutError, ValueError, TypeError, OSError):
         pass
 
-    # W razie krótkiej awarii nie usuwamy listy, która wcześniej działała.
-    return COUNTRY_LIST_CACHE or []
+    # Fallback offline: keep a usable country selector when World Bank is unreachable.
+    if COUNTRY_LIST_CACHE:
+        return COUNTRY_LIST_CACHE
+    return [
+        {"code": code, "iso3": "", "name": name, "capital": "Brak danych",
+         "region": "Brak danych", "income_level": "Brak danych"}
+        for code, name in sorted(COUNTRY_NAMES_PL.items(), key=lambda pair: pair[1].casefold())
+    ]
 
 
 def latest_value(country_code, indicator):
@@ -168,13 +176,9 @@ def latest_value(country_code, indicator):
     for attempt in range(2):
         try:
             # Najpierw lekka odpowiedź z najnowszymi niepustymi obserwacjami.
-            payload = fetch_json(urls[0], timeout=12)
+            payload = fetch_json(urls[0], timeout=5)
             rows = payload[1] if isinstance(payload, list) and len(payload) > 1 and payload[1] else []
             available = [row for row in rows if row.get("value") is not None]
-            if not available:
-                payload = fetch_json(urls[1], timeout=12)
-                rows = payload[1] if isinstance(payload, list) and len(payload) > 1 and payload[1] else []
-                available = [row for row in rows if row.get("value") is not None]
             if available:
                 row = max(available, key=lambda item: int(item.get("date") or 0))
                 result = {"value": row["value"], "year": row.get("date", ""), "source": "World Bank"}
@@ -188,7 +192,7 @@ def latest_value(country_code, indicator):
         except (URLError, HTTPError, TimeoutError, ValueError, TypeError, OSError) as exc:
             last_error = exc
             if attempt < 1:
-                time.sleep(0.3)
+                time.sleep(0.1)
 
     INDICATOR_FETCH_ERRORS[key] = str(last_error or "API unavailable")
     # Stara, wcześniej potwierdzona wartość jest lepsza niż puste pole.
@@ -203,10 +207,10 @@ def owid_latest(slug, iso3, metric_hint):
 
     url = f"https://ourworldindata.org/grapher/{slug}.csv?v=1&csvType=full&useColumnShortNames=false"
     request = Request(url, headers={
-        "User-Agent": "M&E-AI educational public-data app/1.0",
+        "User-Agent": "Military and Economy Informations public-data app/1.0",
         "Accept": "text/csv,text/plain,*/*",
     })
-    with urlopen(request, timeout=20) as response:
+    with urlopen(request, timeout=8) as response:
         content = response.read().decode("utf-8-sig", errors="replace")
 
     reader = csv.DictReader(io.StringIO(content))
@@ -249,7 +253,7 @@ def owid_value_for_year(slug, iso3, year, metric_hint=("population",)):
         return cached[1]
     url = f"https://ourworldindata.org/grapher/{slug}.csv?v=1&csvType=full&useColumnShortNames=false"
     request = Request(url, headers={"User-Agent": "Military and Economy Informations public-data app/1.0", "Accept": "text/csv,text/plain,*/*"})
-    with urlopen(request, timeout=14) as response:
+    with urlopen(request, timeout=8) as response:
         content = response.read().decode("utf-8-sig", errors="replace")
     reader = csv.DictReader(io.StringIO(content))
     fields = reader.fieldnames or []
@@ -298,7 +302,7 @@ def latest_reserves_value(country_code):
             return {**cached[1], "source": source_label, "indicator": indicator}
         try:
             url = f"https://api.worldbank.org/v2/country/{country_code}/indicator/{indicator}?" + urlencode({"format":"json", "per_page":1000})
-            payload = fetch_json(url, timeout=14)
+            payload = fetch_json(url, timeout=5)
             rows = payload[1] if isinstance(payload, list) and len(payload) > 1 and payload[1] else []
             available = [row for row in rows if row.get("value") is not None]
             if available:
@@ -335,52 +339,12 @@ def country_data(code):
     pairs = list(DATA_POOL.map(lambda pair: (pair[0], latest_value(code, pair[1])), INDICATORS.items()))
     raw = dict(pairs)
     reserves_indicator_code = INDICATORS["reserves"]
-    if not raw.get("reserves"):
-        try:
-            reserve_fallback = latest_reserves_value(code)
-            if reserve_fallback:
-                raw["reserves"] = reserve_fallback
-                reserves_indicator_code = reserve_fallback.get("indicator", reserves_indicator_code)
-        except Exception:
-            pass
 
-    # Brakujące serie uzupełniamy równolegle z OWID. Wcześniej kolejne
-    # pobrania CSV odbywały się jedno po drugim, co wydłużało profil państwa.
+    # Nie blokujemy profilu dodatkowymi, dużymi plikami CSV OWID.
+    # Podstawowe wskaźniki pochodzą z World Bank; brakujące obserwacje pozostają jawnie oznaczone.
     spending_source = "World Bank / SIPRI"
     defense_share_source = "World Bank / SIPRI"
-    personnel_source = "World Bank / IISS"
-    fallback_jobs = {}
-    iso3 = country.get("iso3")
-    if iso3:
-        if not raw.get("population"):
-            fallback_jobs["population"] = DATA_POOL.submit(owid_latest, "population", iso3, ("population",))
-        if not raw.get("military_expenditure"):
-            fallback_jobs["military_expenditure"] = DATA_POOL.submit(owid_latest, "military-spending-sipri", iso3, ("military expenditure", "current us"))
-        if not raw.get("defense_share"):
-            fallback_jobs["defense_share"] = DATA_POOL.submit(owid_latest, "military-spending-as-a-share-of-gdp-sipri", iso3, ("gdp",))
-        fallback_jobs["personnel_cow"] = DATA_POOL.submit(owid_latest, "military-personnel", iso3, ("personnel",))
-        fallback_jobs["personnel_iiss"] = DATA_POOL.submit(owid_latest, "armed-forces-personnel", iso3, ("personnel",))
-    fallbacks = {}
-    for key, future in fallback_jobs.items():
-        try:
-            fallbacks[key] = future.result(timeout=30)
-        except Exception:
-            fallbacks[key] = None
-    if not raw.get("population") and fallbacks.get("population"):
-        raw["population"] = {**fallbacks["population"], "source": "Our World in Data / ONZ"}
-    if not raw.get("military_expenditure") and fallbacks.get("military_expenditure"):
-        raw["military_expenditure"] = fallbacks["military_expenditure"]
-        spending_source = "Our World in Data / SIPRI"
-    if not raw.get("defense_share") and fallbacks.get("defense_share"):
-        raw["defense_share"] = fallbacks["defense_share"]
-        defense_share_source = "Our World in Data / SIPRI"
-    for fallback_key, source_name in (("personnel_cow", "Our World in Data / Correlates of War"),
-                                      ("personnel_iiss", "Our World in Data / IISS")):
-        fallback = fallbacks.get(fallback_key)
-        current = raw.get("personnel")
-        if fallback and (not current or int(fallback["year"]) > int(current["year"])):
-            raw["personnel"] = fallback
-            personnel_source = source_name
+    personnel_source = "World Bank"
 
     population = raw["population"]["value"] if raw.get("population") else None
     personnel = raw["personnel"]["value"] if raw.get("personnel") else None
@@ -394,13 +358,6 @@ def country_data(code):
     # Wskaźnik jest orientacyjny: gdy lata populacji i personelu są różne,
     # najpierw próbujemy pobrać ludność z tego samego roku co personel.
     ratio_population = raw.get("population")
-    if personnel is not None and country.get("iso3") and raw.get("personnel", {}).get("year"):
-        try:
-            aligned_population = owid_value_for_year("population", country["iso3"], raw["personnel"]["year"], ("population",))
-            if aligned_population and aligned_population.get("value"):
-                ratio_population = aligned_population
-        except Exception:
-            pass
     ratio_population_value = ratio_population.get("value") if ratio_population else None
     personnel_per_1000 = personnel / ratio_population_value * 1000 if personnel is not None and ratio_population_value else None
     personnel_ratio_note = (f"Personel: {raw['personnel']['year']} · ludność: {ratio_population.get('year', 'najnowszy dostępny rok')}" if personnel_per_1000 is not None else "Brak obu wartości potrzebnych do obliczenia wskaźnika.")
@@ -447,6 +404,31 @@ def country_data(code):
     COUNTRY_DATA_CACHE[code] = (time.time(), result)
     return result
 
+
+
+def country_data_placeholder(code):
+    country = next((item for item in COUNTRY_LIST_CACHE or [] if item["code"] == code.upper()), None)
+    if not country and code.upper() in COUNTRY_NAMES_PL:
+        country = {"code": code.upper(), "iso3": "", "name": COUNTRY_NAMES_PL[code.upper()],
+                   "capital": "Brak danych", "region": "Brak danych", "income_level": "Brak danych"}
+    if not country:
+        return None
+    empty = {key: None for key in INDICATORS}
+    return {
+        "code": code.upper(), "iso3": country.get("iso3", ""), "name": country["name"],
+        "capital": country.get("capital", "Brak danych"), "region": country.get("region", "Brak danych"),
+        "income_level": country.get("income_level", "Brak danych"), "indicators": empty,
+        "indicator_codes": INDICATORS, "population": None, "gdp": None, "defense_share": None,
+        "military_expenditure": None, "personnel": None, "personnel_source": "World Bank",
+        "personnel_scope": None, "military_expenditure_source": "World Bank / SIPRI",
+        "defense_share_source": "World Bank / SIPRI", "land_area": None,
+        "personnel_per_1000": None, "personnel_ratio_note": "Dane są nadal pobierane.",
+        "reported_spending": None, "trade_balance": None,
+        "source": "World Bank — World Development Indicators",
+        "source_url": "https://data.worldbank.org/",
+        "data_quality": {"available": 0, "total": len(INDICATORS), "missing": list(INDICATORS),
+                         "fetch_errors": [], "partial": True, "loading": True, "fetched_at": int(time.time())}
+    }
 
 # --- Konta, sesje i historia (PostgreSQL/Neon lub SQLite lokalnie) ---
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
@@ -767,7 +749,7 @@ def stock_search(query):
     # Yahoo Finance wyszukuje również symbole z giełd poza USA.
     try:
         url = "https://query1.finance.yahoo.com/v1/finance/search?" + urlencode({"q": query, "quotesCount": 100, "newsCount": 0, "listsCount": 0, "enableFuzzyQuery": "true"})
-        payload = fetch_json(url, timeout=14)
+        payload = fetch_json(url, timeout=5)
         for q in payload.get("quotes", []):
             symbol = str(q.get("symbol") or "").strip().upper()
             name = str(q.get("shortname") or q.get("longname") or symbol).strip()
@@ -900,7 +882,7 @@ def stock_history(symbol):
     try:
         if not stooq_symbol: raise RuntimeError("Stooq nie obsługuje tego sufiksu rynku; używam Yahoo Finance")
         url = "https://stooq.com/q/d/l/?" + urlencode({"s": stooq_symbol, "i": "d"})
-        request = Request(url, headers={"User-Agent": "Mozilla/5.0 M&E-AI educational project", "Accept": "text/csv,*/*"})
+        request = Request(url, headers={"User-Agent": "Mozilla/5.0 Military and Economy Informations educational project", "Accept": "text/csv,*/*"})
         with urlopen(request, timeout=15) as response:
             raw = response.read().decode("utf-8", errors="replace")
         lines = raw.strip().splitlines()
@@ -1158,7 +1140,7 @@ def _fetch_article(item):
         return item
     try:
         request = Request(url, headers={
-            "User-Agent": "Mozilla/5.0 (compatible; M&E-AI-Research/1.0)",
+            "User-Agent": "Mozilla/5.0 (compatible; Military and Economy Informations-Research/1.0)",
             "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
         })
         with urlopen(request, timeout=6) as response:
@@ -1256,17 +1238,17 @@ def _compose_researched_answer(query, results, language="pl"):
                 break
         evidence = snippets
     framing = {
-        "pl": ("Nie udało się odczytać wystarczającej treści, aby przygotować rzetelną odpowiedź. Spróbuj ponownie lub doprecyzuj pytanie.", "Odpowiedź M&E-AI:", "Informacje zestawiono z kilku niezależnych stron. Sprawdź daty publikacji i kontekst w źródłach.", "Uwaga: znaleziono ograniczoną liczbę niezależnych źródeł; traktuj odpowiedź jako wstępne podsumowanie.", "Treść źródeł jest tłumaczona na wybrany język, jeśli bezpłatna usługa tłumaczenia jest dostępna."),
-        "en": ("I could not read enough page content to prepare a reliable answer. Try again or refine your question.", "M&E-AI answer:", "The information was compared across several independent websites. Check publication dates and context.", "Note: only a limited number of independent sources were found; treat this as a preliminary summary.", "Source text is translated into the selected language when the free translation service is available."),
-        "de": ("Es konnten nicht genügend Inhalte für eine zuverlässige Antwort gelesen werden. Versuche es erneut oder präzisiere die Frage.", "M&E-AI-Antwort:", "Die Angaben wurden mit mehreren unabhängigen Webseiten verglichen; Datum und Kontext sind wichtig.", "Hinweis: Es wurden nur wenige unabhängige Quellen gefunden; dies ist eine vorläufige Zusammenfassung.", "Quellenauszüge können in der Originalsprache bleiben."),
-        "es": ("No se pudo leer suficiente contenido para preparar una respuesta fiable. Inténtalo de nuevo o concreta la pregunta.", "Respuesta de M&E-AI:", "La información se comparó con varios sitios independientes; las fechas y el contexto importan.", "Nota: se encontraron pocas fuentes independientes; considera esto un resumen preliminar.", "Los fragmentos pueden conservar el idioma original."),
-        "fr": ("Le contenu accessible était insuffisant pour une réponse fiable. Réessayez ou précisez la question.", "Réponse M&E-AI :", "Les informations ont été comparées à plusieurs sites indépendants ; les dates et le contexte comptent.", "Remarque : peu de sources indépendantes ont été trouvées ; ce résumé est préliminaire.", "Les extraits peuvent rester dans leur langue d’origine."),
-        "zh": ("未能读取足够的网页内容来形成可靠答案。请稍后重试或进一步明确问题", "M&E-AI 回答：", "信息已与多个独立网站进行比较。请核对发布日期和上下文。", "注意：找到的独立来源有限，请将此内容视为初步摘要。", "来源摘录可能保留原始语言。"),
-        "pt": ("Não foi possível ler conteúdo suficiente para uma resposta confiável. Tente novamente ou reformule a pergunta.", "Resposta M&E-AI com base nas fontes consultadas:", "As informações foram comparadas com vários sites independentes. Confira as datas e o contexto.", "Nota: foram encontradas poucas fontes independentes; este é um resumo preliminar.", "Os trechos podem permanecer no idioma original."),
-        "ru": ("Не удалось прочитать достаточно материалов для надёжного ответа. Попробуйте ещё раз или уточните вопрос.", "Ответ M&E-AI на основе найденных источников:", "Информация сопоставлена с несколькими независимыми сайтами. Проверьте даты и контекст.", "Примечание: найдено мало независимых источников; это предварительное резюме.", "Фрагменты источников могут остаться на языке оригинала."),
-        "ja": ("信頼できる回答を作成するための十分な本文を取得できませんでした。再試行するか、質問を具体化してください。", "取得した情報源に基づく M&E-AI の回答：", "複数の独立したサイトの情報を比較しました。公開日と文脈を確認してください。", "注意：独立した情報源が限られているため、暫定的な要約として扱ってください。", "引用部分は元の言語のまま表示される場合があります。"),
-        "it": ("Non è stato possibile leggere contenuti sufficienti per una risposta affidabile. Riprova o precisa la domanda.", "Risposta M&E-AI basata sulle fonti consultate:", "Le informazioni sono state confrontate con diversi siti indipendenti. Verifica date e contesto.", "Nota: sono state trovate poche fonti indipendenti; questa è una sintesi preliminare.", "Gli estratti possono rimanere nella lingua originale."),
-        "ar": ("تعذرت قراءة محتوى كافٍ لإعداد إجابة موثوقة. حاول مرة أخرى أو وضّح سؤالك.", "إجابة M&E-AI بناءً على المصادر التي تم الوصول إليها:", "تمت مقارنة المعلومات عبر عدة مواقع مستقلة. تحقق من تواريخ النشر والسياق.", "ملاحظة: عُثر على عدد محدود من المصادر المستقلة؛ اعتبر هذا ملخصاً أولياً.", "قد تبقى مقتطفات المصادر بلغتها الأصلية.")
+        "pl": ("Nie udało się odczytać wystarczającej treści, aby przygotować rzetelną odpowiedź. Spróbuj ponownie lub doprecyzuj pytanie.", "Odpowiedź Military and Economy Informations:", "Informacje zestawiono z kilku niezależnych stron. Sprawdź daty publikacji i kontekst w źródłach.", "Uwaga: znaleziono ograniczoną liczbę niezależnych źródeł; traktuj odpowiedź jako wstępne podsumowanie.", "Treść źródeł jest tłumaczona na wybrany język, jeśli bezpłatna usługa tłumaczenia jest dostępna."),
+        "en": ("I could not read enough page content to prepare a reliable answer. Try again or refine your question.", "Military and Economy Informations answer:", "The information was compared across several independent websites. Check publication dates and context.", "Note: only a limited number of independent sources were found; treat this as a preliminary summary.", "Source text is translated into the selected language when the free translation service is available."),
+        "de": ("Es konnten nicht genügend Inhalte für eine zuverlässige Antwort gelesen werden. Versuche es erneut oder präzisiere die Frage.", "Military and Economy Informations-Antwort:", "Die Angaben wurden mit mehreren unabhängigen Webseiten verglichen; Datum und Kontext sind wichtig.", "Hinweis: Es wurden nur wenige unabhängige Quellen gefunden; dies ist eine vorläufige Zusammenfassung.", "Quellenauszüge können in der Originalsprache bleiben."),
+        "es": ("No se pudo leer suficiente contenido para preparar una respuesta fiable. Inténtalo de nuevo o concreta la pregunta.", "Respuesta de Military and Economy Informations:", "La información se comparó con varios sitios independientes; las fechas y el contexto importan.", "Nota: se encontraron pocas fuentes independientes; considera esto un resumen preliminar.", "Los fragmentos pueden conservar el idioma original."),
+        "fr": ("Le contenu accessible était insuffisant pour une réponse fiable. Réessayez ou précisez la question.", "Réponse Military and Economy Informations :", "Les informations ont été comparées à plusieurs sites indépendants ; les dates et le contexte comptent.", "Remarque : peu de sources indépendantes ont été trouvées ; ce résumé est préliminaire.", "Les extraits peuvent rester dans leur langue d’origine."),
+        "zh": ("未能读取足够的网页内容来形成可靠答案。请稍后重试或进一步明确问题", "Military and Economy Informations 回答：", "信息已与多个独立网站进行比较。请核对发布日期和上下文。", "注意：找到的独立来源有限，请将此内容视为初步摘要。", "来源摘录可能保留原始语言。"),
+        "pt": ("Não foi possível ler conteúdo suficiente para uma resposta confiável. Tente novamente ou reformule a pergunta.", "Resposta Military and Economy Informations com base nas fontes consultadas:", "As informações foram comparadas com vários sites independentes. Confira as datas e o contexto.", "Nota: foram encontradas poucas fontes independentes; este é um resumo preliminar.", "Os trechos podem permanecer no idioma original."),
+        "ru": ("Не удалось прочитать достаточно материалов для надёжного ответа. Попробуйте ещё раз или уточните вопрос.", "Ответ Military and Economy Informations на основе найденных источников:", "Информация сопоставлена с несколькими независимыми сайтами. Проверьте даты и контекст.", "Примечание: найдено мало независимых источников; это предварительное резюме.", "Фрагменты источников могут остаться на языке оригинала."),
+        "ja": ("信頼できる回答を作成するための十分な本文を取得できませんでした。再試行するか、質問を具体化してください。", "取得した情報源に基づく Military and Economy Informations の回答：", "複数の独立したサイトの情報を比較しました。公開日と文脈を確認してください。", "注意：独立した情報源が限られているため、暫定的な要約として扱ってください。", "引用部分は元の言語のまま表示される場合があります。"),
+        "it": ("Non è stato possibile leggere contenuti sufficienti per una risposta affidabile. Riprova o precisa la domanda.", "Risposta Military and Economy Informations basata sulle fonti consultate:", "Le informazioni sono state confrontate con diversi siti indipendenti. Verifica date e contesto.", "Nota: sono state trovate poche fonti indipendenti; questa è una sintesi preliminare.", "Gli estratti possono rimanere nella lingua originale."),
+        "ar": ("تعذرت قراءة محتوى كافٍ لإعداد إجابة موثوقة. حاول مرة أخرى أو وضّح سؤالك.", "إجابة Military and Economy Informations بناءً على المصادر التي تم الوصول إليها:", "تمت مقارنة المعلومات عبر عدة مواقع مستقلة. تحقق من تواريخ النشر والسياق.", "ملاحظة: عُثر على عدد محدود من المصادر المستقلة؛ اعتبر هذا ملخصاً أولياً.", "قد تبقى مقتطفات المصادر بلغتها الأصلية.")
     }
     frame = framing.get(language, framing["pl"])
     if not evidence:
@@ -1278,18 +1260,18 @@ def _compose_researched_answer(query, results, language="pl"):
         lines.append(f"• {localized}")
     distinct_domains = {urlparse(item.get("url", "")).netloc.casefold().removeprefix("www.") for item in results}
     citation_note = {
-        "pl": "M&E-AI nie dopowiada brakujących faktów. ",
-        "en": "M&E-AI does not invent missing facts. ",
-        "de": "M&E-AI erfindet keine fehlenden Fakten. ",
-        "es": "M&E-AI no inventa datos ausentes. ",
-        "fr": "M&E-AI n’invente pas les faits manquants. ",
-        "zh": "M&E-AI 不会编造缺失事实。",
-        "pt": "M&E-AI não inventa fatos ausentes. ",
-        "ru": "M&E-AI не выдумывает недостающие факты. ",
-        "ja": "M&E-AIは不足している事実を作りません。",
-        "it": "M&E-AI non inventa fatti mancanti. ",
-        "ar": "لا يختلق M&E-AI الحقائق الناقصة. "
-    }.get(language, "M&E-AI nie dopowiada brakujących faktów. ")
+        "pl": "Military and Economy Informations nie dopowiada brakujących faktów. ",
+        "en": "Military and Economy Informations does not invent missing facts. ",
+        "de": "Military and Economy Informations erfindet keine fehlenden Fakten. ",
+        "es": "Military and Economy Informations no inventa datos ausentes. ",
+        "fr": "Military and Economy Informations n’invente pas les faits manquants. ",
+        "zh": "Military and Economy Informations 不会编造缺失事实。",
+        "pt": "Military and Economy Informations não inventa fatos ausentes. ",
+        "ru": "Military and Economy Informations не выдумывает недостающие факты. ",
+        "ja": "Military and Economy Informationsは不足している事実を作りません。",
+        "it": "Military and Economy Informations non inventa fatti mancanti. ",
+        "ar": "لا يختلق Military and Economy Informations الحقائق الناقصة. "
+    }.get(language, "Military and Economy Informations nie dopowiada brakujących faktów. ")
     
     return "\n".join(lines)
 
@@ -1449,7 +1431,7 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 <div class="note">● SYSTEM ONLINE<small>Dane publiczne • projekt edukacyjny</small></div></aside>
 <main id="top"><header class="topbar"><div class="top-title"><button type="button" class="gear-button" id="open-settings" title="Ustawienia profilu" aria-label="Ustawienia profilu">⚙</button><div><div class="eyebrow">MILITARY AND ECONOMY INFORMATIONS</div><div id="profile-label" class="muted">Nie zalogowano</div></div></div><div class="top-actions"><button type="button" id="logout-button">WYLOGUJ</button><div class="status">● INTERFEJS GOTOWY</div></div></header>
 <nav class="mobile-nav" aria-label="Nawigacja"><a class="nav active" data-nav-icon="▦" data-page="dashboard" href="#dashboard">Dashboard</a><a class="nav" data-nav-icon="◎" data-page="country" href="#country">Country</a><a class="nav" data-nav-icon="⇄" data-page="comparison" href="#comparison">Compare</a><a class="nav" data-nav-icon="▥" data-page="markets" href="#markets">Markets</a><a class="nav" data-nav-icon="¤" data-page="currency" href="#currency">FX</a><a class="nav" data-nav-icon="⇄" data-page="converter" href="#converter">Convert</a><a class="nav" data-nav-icon="◷" data-page="history" href="#history">History</a><a class="nav" data-nav-icon="⚙" data-page="settings" href="#settings">Settings</a></nav>
-<div class="page-view active" data-view="dashboard"><section class="hero"><div><div class="eyebrow">GLOBAL COUNTRY EXPLORER</div><h1 style="font-size:clamp(28px,4vw,48px);margin:10px 0 16px">Military &amp; Economy Intelligence</h1><h2>Analizuj państwa.<br><em>Odkrywaj dane.</em></h2><p>Publiczne dane o ludności, gospodarce, wydatkach wojskowych, personelu i ogólnych instytucjach obronnych.</p></div><div class="hero-mark">M&<span>◈</span>E-AI</div></section>
+<div class="page-view active" data-view="dashboard"><section class="hero"><div><div class="eyebrow">GLOBAL COUNTRY EXPLORER</div><h1 style="font-size:clamp(28px,4vw,48px);margin:10px 0 16px">Military and Economy Informations</h1><h2>Analizuj państwa.<br><em>Odkrywaj dane.</em></h2><p>Publiczne dane o ludności, gospodarce, wydatkach wojskowych, personelu i ogólnych instytucjach obronnych.</p></div><div class="hero-mark">M&<span>◈</span>E-AI</div></section>
 </div>
 <div class="page-view" data-view="country"><section class="selector panel"><div><div class="eyebrow">OBSZAR ANALIZY</div><h3>Wybierz państwo</h3><span class="muted" id="country-count">Wczytywanie listy państw...</span></div><div class="country-controls"><select id="country"><option value="PL">Polska</option></select><div class="country-autocomplete"><input id="country-search" type="search" autocomplete="off" placeholder="Wpisz nazwę kraju…" aria-label="Wyszukaj kraj"><div id="country-suggestions" class="country-suggestions" hidden></div></div></div></section><section id="overview"><div class="section-head"><div><div class="eyebrow">PUBLIC DATA OVERVIEW</div><h3 id="country-title">Polska</h3><span class="muted" id="country-data-status">Wczytywanie danych…</span><button id="country-refresh" type="button" style="margin-top:7px">ODŚWIEŻ DANE</button></div><span class="live">● WORLD BANK</span></div>
 <div class="stats">
@@ -1512,8 +1494,8 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 <button id="aero-save" type="button" style="margin-top:12px">ZAPISZ SYMULACJĘ W HISTORII</button><div class="muted" id="aero-status" style="margin-top:8px">Zmień suwaki, aby aktualizować model.</div>
 </div>
 <div class="ai-grid"><div class="ai-card panel"><h4>Symulator scenariuszy</h4><label for="sim-type">Rodzaj symulacji</label><select id="sim-type"><option value="gdp">Wzrost gospodarki / PKB</option><option value="stock">Scenariusz wartości akcji</option><option value="inflation">Inflacja i siła nabywcza</option><option value="defense">Zagregowany budżet obronny państwa</option></select><label for="sim-start">Wartość początkowa (liczba)</label><input id="sim-start" type="number" min="0.01" step="any" value="1000000000"><label for="sim-rate">Roczna zmiana (%)</label><input id="sim-rate" type="number" step="0.1" value="3"><label for="sim-years">Liczba lat</label><select id="sim-years"><option>1</option><option>3</option><option selected>5</option><option>10</option><option>15</option><option>20</option></select><label for="sim-title">Nazwa scenariusza</label><input id="sim-title" maxlength="100" placeholder="Np. Umiarkowany wzrost 5 lat"><button id="run-simulation" type="button" style="margin-top:12px">URUCHOM I ZAPISZ SYMULACJĘ</button></div><div class="ai-card panel"><h4>Generator obrazów AI</h4><label for="image-prompt">Opisz obraz, który chcesz wygenerować</label><textarea id="image-prompt" rows="5" maxlength="800" placeholder="Np. futurystyczne miasto nad morzem, styl realistycznej ilustracji..."></textarea><label for="image-style">Styl obrazu</label><select id="image-style"><option value="photorealistic">Fotorealistyczny</option><option value="digital art">Digital art</option><option value="cinematic concept art">Koncepcyjny / filmowy</option><option value="3d render">Render 3D</option><option value="watercolor illustration">Akwarela</option></select><button id="generate-site-image" type="button" style="margin-top:12px">GENERUJ OBRAZ</button><div id="image-generation-status" class="muted" style="margin-top:10px">Generator korzysta z bezpłatnego, limitowanego endpointu zewnętrznego; może być przeciążony lub czasowo niedostępny.</div><img id="generated-image" class="generated-image" alt="Wygenerowany obraz" hidden></div></div><div id="simulation-output" class="ai-result" hidden></div><canvas id="simulation-chart" class="sim-chart" hidden></canvas><div class="section-head" style="margin-top:24px"><div><div class="eyebrow">SAVED SIMULATIONS</div><h3>Historia symulacji</h3></div><button id="sim-history-refresh" type="button">ODŚWIEŻ HISTORIĘ</button></div><div id="simulation-history" class="sim-history"><span class="muted">Zaloguj się, aby zobaczyć zapisane symulacje.</span></div></section></div><div class="page-view" data-view="settings"><section class="panel" style="padding:22px;margin-top:24px"><div class="eyebrow">PROFILE SETTINGS</div><h3>Ustawienia</h3><div class="settings-row" style="margin:18px 0"><label for="language-select">Język strony:</label><select id="language-select" class="language-select" aria-label="Język strony"><option value="pl">Polski</option><option value="en">English</option><option value="de">Deutsch</option><option value="es">Español</option><option value="zh">中文</option><option value="fr">Français</option><option value="pt">Português</option><option value="ru">Русский</option><option value="ja">日本語</option><option value="it">Italiano</option><option value="ar">العربية</option></select></div><div class="profile-tools"><img id="avatar-preview" alt="Zdjęcie profilowe" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Ccircle cx='24' cy='24' r='24' fill='%23263740'/%3E%3Ctext x='24' y='31' text-anchor='middle' fill='white' font-size='20'%3E?%3C/text%3E%3C/svg%3E"><input id="avatar-file" type="file" accept="image/png,image/jpeg,image/webp"><button id="avatar-save" type="button">ZAPISZ ZDJĘCIE</button></div><div class="settings-row"><label for="device-mode">Układ urządzenia:</label><select id="device-mode"><option value="auto">Automatyczny</option><option value="computer">Komputer</option><option value="phone">Telefon</option><option value="tablet">Tablet</option><option value="tv">Telewizor</option></select><button id="device-save" type="button">ZASTOSUJ</button></div><p class="muted">Wybrany język jest zapisywany w tej przeglądarce i stosowany w całym interfejsie.</p></section></div><div class="page-view" data-view="history"><section class="panel" id="history" style="padding:22px;margin-top:24px"><div class="section-head"><div><div class="eyebrow">PERSONAL ACTIVITY</div><h3>Historia wyszukiwania</h3></div><button id="history-refresh" type="button">ODŚWIEŻ</button></div><div id="history-list" class="history-list"><span class="muted">Zaloguj się, aby zobaczyć historię.</span></div></section></div>
-<div class="page-view" data-view="assistant"><section class="lower"><article class="panel assistant" id="assistant"><div class="assistant-title"><div><div class="eyebrow">INTERFEJS KONWERSACYJNY</div><h3>✳ M&E-AI Assistant</h3></div><span class="live">BETA</span></div>
-<div class="chatlog" id="chatlog"><div class="bubble bot">Witaj w M&E-AI. Zadaj pytanie — w razie potrzeby asystent sam sprawdzi dostępne informacje w internecie. Możesz też wpisać działanie matematyczne.</div></div><form id="chatform"><input id="question" placeholder="Zapytaj M&E-AI lub wpisz działanie, np. 125*1.23" required><button>WYŚLIJ ↗</button></form></article></section></div>
+<div class="page-view" data-view="assistant"><section class="lower"><article class="panel assistant" id="assistant"><div class="assistant-title"><div><div class="eyebrow">INTERFEJS KONWERSACYJNY</div><h3>✳ Military and Economy Informations Assistant</h3></div><span class="live">BETA</span></div>
+<div class="chatlog" id="chatlog"><div class="bubble bot">Witaj w Military and Economy Informations. Zadaj pytanie — w razie potrzeby asystent sam sprawdzi dostępne informacje w internecie. Możesz też wpisać działanie matematyczne.</div></div><form id="chatform"><input id="question" placeholder="Zapytaj Military and Economy Informations lub wpisz działanie, np. 125*1.23" required><button>WYŚLIJ ↗</button></form></article></section></div>
 <footer>Military and Economy Informations <span>Projekt edukacyjny • dane mogą być niepełne lub opóźnione</span><a href="https://data.worldbank.org/" target="_blank" rel="noopener">WORLD BANK DATA ↗</a></footer>
 </main></div>
 <div id="auth-cover" class="auth-cover"><div class="auth-card"><div class="eyebrow">MILITARY AND ECONOMY INFORMATIONS / SECURE ACCESS</div><h2>Witaj na Military and Economy Informations</h2><p>Załóż konto lub zaloguj się, aby korzystać z giełdy, wyszukiwania internetowego i własnej historii.</p><div class="auth-actions"><button id="show-login" type="button">ZALOGUJ SIĘ</button><button id="show-register" type="button" style="background:#263640;color:#eaf1f5">STWÓRZ KONTO</button></div><form id="auth-form"><input id="auth-username" autocomplete="username" minlength="3" maxlength="32" placeholder="Nazwa użytkownika" required><input id="auth-password" type="password" autocomplete="current-password" minlength="10" maxlength="128" placeholder="Hasło (min. 10 znaków)" required><input id="auth-confirm" class="auth-hidden" type="password" autocomplete="new-password" minlength="10" maxlength="128" placeholder="Powtórz hasło"><button id="auth-submit" type="submit" style="width:100%;margin-top:8px">ZALOGUJ SIĘ</button></form><div id="auth-error" class="auth-error"></div><p class="market-disclaimer">Logowanie odbywa się wyłącznie przez nazwę użytkownika i hasło. Hasła są przechowywane jako bezpieczne skróty PBKDF2, a nie zwykły tekst. Nie używaj hasła z innych ważnych kont.</p></div></div>
@@ -1578,7 +1560,7 @@ const UI_TEXT={
  'Giełdy':{en:'Markets',de:'Börsen',es:'Mercados',zh:'股市',fr:'Marchés',pt:'Mercados',ru:'Биржи',ja:'市場',it:'Mercati',ar:'الأسواق'},
  'Internet':{en:'Web search',de:'Internetsuche',es:'Internet',zh:'网络搜索',fr:'Recherche web',pt:'Pesquisa na web',ru:'Поиск в интернете',ja:'ウェブ検索',it:'Ricerca web',ar:'بحث الويب'},
  'Historia':{en:'History',de:'Verlauf',es:'Historial',zh:'历史记录',fr:'Historique',pt:'Histórico',ru:'История',ja:'履歴',it:'Cronologia',ar:'السجل'},
- 'Asystent M&E-AI':{en:'M&E-AI Assistant',de:'M&E-AI-Assistent',es:'Asistente M&E-AI',zh:'M&E-AI 助手',fr:'Assistant M&E-AI',pt:'Assistente M&E-AI',ru:'Ассистент M&E-AI',ja:'M&E-AI アシスタント',it:'Assistente M&E-AI',ar:'مساعد M&E-AI'},
+ 'Asystent Military and Economy Informations':{en:'Military and Economy Informations Assistant',de:'Military and Economy Informations-Assistent',es:'Asistente Military and Economy Informations',zh:'Military and Economy Informations 助手',fr:'Assistant Military and Economy Informations',pt:'Assistente Military and Economy Informations',ru:'Ассистент Military and Economy Informations',ja:'Military and Economy Informations アシスタント',it:'Assistente Military and Economy Informations',ar:'مساعد Military and Economy Informations'},
  'Dane publiczne • projekt edukacyjny':{en:'Public data • educational project',de:'Öffentliche Daten • Bildungsprojekt',es:'Datos públicos • proyecto educativo',zh:'公开数据 • 教育项目',fr:'Données publiques • projet éducatif',pt:'Dados públicos • projeto educativo',ru:'Открытые данные • учебный проект',ja:'公開データ • 教育プロジェクト',it:'Dati pubblici • progetto educativo',ar:'بيانات عامة • مشروع تعليمي'},
  'Nie zalogowano':{en:'Not logged in',de:'Nicht angemeldet',es:'No has iniciado sesión',zh:'未登录',fr:'Non connecté',pt:'Não conectado',ru:'Не выполнен вход',ja:'未ログイン',it:'Non hai effettuato l’accesso',ar:'لم يتم تسجيل الدخول'},
  'WYLOGUJ':{en:'LOG OUT',de:'ABMELDEN',es:'CERRAR SESIÓN',zh:'退出登录',fr:'DÉCONNEXION',pt:'SAIR',ru:'ВЫЙТИ',ja:'ログアウト',it:'ESCI',ar:'تسجيل الخروج'},
@@ -1752,7 +1734,7 @@ addUI('Katalog sprzętu wojskowego',['Military equipment directory','Verzeichnis
 addUI('Wyszukaj spółkę według nazwy lub symbolu',['Search for a company by name or ticker','Unternehmen nach Name oder Ticker suchen','Buscar empresa por nombre o símbolo','按公司名称或代码搜索','Rechercher une société par nom ou symbole','Pesquisar empresa por nome ou ticker','Поиск компании по названию или тикеру','会社名またはティッカーで検索','Cerca un’azienda per nome o ticker','ابحث عن شركة بالاسم أو الرمز']);
 addUI('SZUKAJ',['SEARCH','SUCHEN','BUSCAR','搜索','RECHERCHER','PESQUISAR','ПОИСК','検索','CERCA','بحث']);
 addUI('SZUKAJ W SIECI',['SEARCH THE WEB','IM WEB SUCHEN','BUSCAR EN LA WEB','网络搜索','RECHERCHER SUR LE WEB','PESQUISAR NA WEB','ИСКАТЬ В СЕТИ','ウェブ検索','CERCA SUL WEB','ابحث على الويب']);
-addUI('Wpisz pytanie, a M&E-AI pobierze kontekst i źródła z wyszukiwarki. M&E-AI najpierw tworzy krótką odpowiedź z fragmentów znalezionych stron, a pod nią pokazuje linki do potwierdzenia informacji.',['Enter a question and M&E-AI will retrieve context and sources from search engines. It builds a short answer from retrieved page content and provides links for verification.','Gib eine Frage ein. M&E-AI ruft Kontext und Quellen aus Suchmaschinen ab und erstellt eine kurze Antwort mit Links zur Überprüfung.','Escribe una pregunta y M&E-AI buscará contexto y fuentes para crear una respuesta breve con enlaces de verificación.','输入问题，M&E-AI 将检索上下文和来源，并提供简短回答及核查链接。','Saisissez une question : M&E-AI récupérera le contexte et les sources, puis fournira une réponse concise avec des liens de vérification.','Digite uma pergunta. O M&E-AI buscará contexto e fontes e criará uma resposta breve com links para verificação.','Введите вопрос: M&E-AI найдёт контекст и источники, подготовит краткий ответ и ссылки для проверки.','質問を入力すると、M&E-AIが情報源を検索し、確認用リンク付きの短い回答を作成します。','Inserisci una domanda: M&E-AI cercherà contesto e fonti e preparerà una risposta breve con link di verifica.','أدخل سؤالاً وسيبحث M&E-AI عن السياق والمصادر ويقدم إجابة موجزة وروابط للتحقق.']);
+addUI('Wpisz pytanie, a Military and Economy Informations pobierze kontekst i źródła z wyszukiwarki. Military and Economy Informations najpierw tworzy krótką odpowiedź z fragmentów znalezionych stron, a pod nią pokazuje linki do potwierdzenia informacji.',['Enter a question and Military and Economy Informations will retrieve context and sources from search engines. It builds a short answer from retrieved page content and provides links for verification.','Gib eine Frage ein. Military and Economy Informations ruft Kontext und Quellen aus Suchmaschinen ab und erstellt eine kurze Antwort mit Links zur Überprüfung.','Escribe una pregunta y Military and Economy Informations buscará contexto y fuentes para crear una respuesta breve con enlaces de verificación.','输入问题，Military and Economy Informations 将检索上下文和来源，并提供简短回答及核查链接。','Saisissez une question : Military and Economy Informations récupérera le contexte et les sources, puis fournira une réponse concise avec des liens de vérification.','Digite uma pergunta. O Military and Economy Informations buscará contexto e fontes e criará uma resposta breve com links para verificação.','Введите вопрос: Military and Economy Informations найдёт контекст и источники, подготовит краткий ответ и ссылки для проверки.','質問を入力すると、Military and Economy Informationsが情報源を検索し、確認用リンク付きの短い回答を作成します。','Inserisci una domanda: Military and Economy Informations cercherà contesto e fonti e preparerà una risposta breve con link di verifica.','أدخل سؤالاً وسيبحث Military and Economy Informations عن السياق والمصادر ويقدم إجابة موجزة وروابط للتحقق.']);
 addUI('Wydatki wojskowe',['Military spending','Militärausgaben','Gasto militar','军事支出','Dépenses militaires','Gastos militares','Военные расходы','軍事支出','Spese militari','الإنفاق العسكري']);
 addUI('Brak danych',['No data','Keine Daten','Sin datos','暂无数据','Aucune donnée','Sem dados','Нет данных','データなし','Nessun dato','لا توجد بيانات']);
 addUI('Rok:',['Year:','Jahr:','Año:','年份：','Année :','Ano:','Год:','年：','Anno:','السنة:']);
@@ -1781,10 +1763,10 @@ addUI('Publiczne dane o ludności, gospodarce, wydatkach wojskowych, personelu i
 addUI('Dane obronne: SIPRI — wydatki wojskowe · Our World in Data — personel · World Bank API. Brak danych nie jest zamieniany na zero.',['Defence data: SIPRI — military spending · Our World in Data — personnel · World Bank API. Missing data is not treated as zero.','Verteidigungsdaten: SIPRI — Militärausgaben · Our World in Data — Personal · Weltbank-API. Fehlende Daten werden nicht als null behandelt.','Datos de defensa: SIPRI — gasto militar · Our World in Data — personal · API del Banco Mundial. Los datos ausentes no se convierten en cero.','国防数据：SIPRI—军事支出 · Our World in Data—人员 · 世界银行 API。缺失数据不会被视为零。','Données de défense : SIPRI — dépenses militaires · Our World in Data — personnel · API Banque mondiale. Les données manquantes ne sont pas remplacées par zéro.','Dados de defesa: SIPRI — gastos militares · Our World in Data — pessoal · API do Banco Mundial. Dados ausentes não são tratados como zero.','Данные об обороне: SIPRI — военные расходы · Our World in Data — персонал · API Всемирного банка. Отсутствующие данные не заменяются нулём.','防衛データ：SIPRI—軍事支出 · Our World in Data—人員 · 世界銀行API。欠損データをゼロとして扱いません。','Dati sulla difesa: SIPRI — spese militari · Our World in Data — personale · API Banca Mondiale. I dati mancanti non vengono considerati zero.','بيانات الدفاع: SIPRI — الإنفاق العسكري · Our World in Data — الأفراد · واجهة البنك الدولي. لا يتم تحويل البيانات المفقودة إلى صفر.']);
 addUI('Poniższe wartości są pobierane z publicznych szeregów danych Banku Światowego. Każda liczba ma własny rok obserwacji. Różne wskaźniki mogą pochodzić z różnych lat — nie należy traktować ich jako jednego pomiaru w tym samym czasie.',['The values below come from public World Bank data series. Each figure has its own observation year. Different indicators may refer to different years and should not be treated as one simultaneous measurement.','Die folgenden Werte stammen aus öffentlichen Datenreihen der Weltbank. Jede Zahl hat ein eigenes Beobachtungsjahr. Verschiedene Indikatoren können aus unterschiedlichen Jahren stammen.','Los valores siguientes proceden de series públicas del Banco Mundial. Cada cifra tiene su propio año de observación. Los indicadores pueden corresponder a años distintos.','以下数值来自世界银行公开数据序列。每个数值都有自己的观测年份，不同指标可能来自不同年份。','Les valeurs ci-dessous proviennent des séries publiques de la Banque mondiale. Chaque chiffre possède sa propre année d’observation ; les indicateurs peuvent concerner des années différentes.','Os valores abaixo vêm de séries públicas do Banco Mundial. Cada número tem seu próprio ano de observação; os indicadores podem corresponder a anos diferentes.','Значения взяты из открытых рядов данных Всемирного банка. У каждого показателя свой год наблюдения; показатели могут относиться к разным годам.','以下の値は世界銀行の公開データ系列に基づきます。各数値には個別の観測年があり、指標ごとに年が異なる場合があります。','I valori seguenti provengono dalle serie pubbliche della Banca Mondiale. Ogni dato ha il proprio anno di osservazione; gli indicatori possono riferirsi ad anni diversi.','تأتي القيم التالية من سلاسل بيانات البنك الدولي العامة. لكل رقم سنة رصد خاصة به، وقد تعود المؤشرات المختلفة إلى سنوات مختلفة.']);
 addUI('Wyszukuj spółki według nazwy lub symbolu, otwieraj wykresy dziennych cen zamknięcia i sprawdzaj rynek notowania. Katalog spółek pochodzi z publicznego pliku SEC (spółki raportujące w USA), a historię cen aplikacja próbuje pobrać ze Stooq, a następnie z Yahoo Finance. To nie obejmuje wszystkich firm i nie są to notowania na żywo.',['Search companies by name or ticker, view daily closing-price charts and check the listing market. The company directory comes from the public SEC file (US reporting companies); price history is retrieved from Stooq and then Yahoo Finance. Coverage is incomplete and quotes are not live.','Suche Unternehmen nach Name oder Ticker, zeige tägliche Schlusskursdiagramme und prüfe den Handelsplatz. Das Verzeichnis stammt aus der öffentlichen SEC-Datei; Kursdaten kommen von Stooq und ersatzweise Yahoo Finance. Die Abdeckung ist unvollständig und nicht live.','Busca empresas por nombre o símbolo, consulta gráficos diarios de cierre y comprueba el mercado. El catálogo procede del archivo público de la SEC; los precios históricos se consultan en Stooq y luego Yahoo Finance. No incluye todas las empresas ni ofrece cotizaciones en tiempo real.','按名称或代码搜索公司，查看每日收盘价图表并确认上市市场。公司目录来自 SEC 公开文件，历史价格尝试从 Stooq 和 Yahoo Finance 获取。覆盖范围不完整，行情并非实时。','Recherchez des sociétés par nom ou symbole, consultez les graphiques des clôtures quotidiennes et vérifiez le marché. Le répertoire provient du fichier public de la SEC ; l’historique vient de Stooq puis Yahoo Finance. La couverture est partielle et les cours ne sont pas en direct.','Pesquise empresas por nome ou ticker, veja gráficos de fechamento diário e confira o mercado. O catálogo vem do arquivo público da SEC; o histórico é consultado no Stooq e depois no Yahoo Finance. A cobertura é parcial e as cotações não são em tempo real.','Ищите компании по названию или тикеру, просматривайте графики дневных цен закрытия и проверяйте биржу. Каталог основан на открытом файле SEC; история цен запрашивается у Stooq, затем у Yahoo Finance. Охват неполный, котировки не в реальном времени.','会社名やティッカーで検索し、日次終値チャートと上場市場を確認できます。企業一覧はSEC公開ファイルに基づき、価格履歴はStooq、次にYahoo Financeから取得します。対象は全企業ではなく、リアルタイム価格ではありません。','Cerca aziende per nome o ticker, visualizza grafici dei prezzi di chiusura giornalieri e controlla il mercato. L’elenco proviene dal file pubblico SEC; lo storico viene richiesto a Stooq e poi a Yahoo Finance. La copertura è parziale e le quotazioni non sono in tempo reale.','ابحث عن الشركات بالاسم أو الرمز، واعرض مخططات أسعار الإغلاق اليومية وتحقق من السوق. يأتي الدليل من ملف SEC العام، ويحاول التطبيق جلب سجل الأسعار من Stooq ثم Yahoo Finance. التغطية غير كاملة والأسعار ليست مباشرة.']);
-addUI('Witaj w M&E-AI. Wybierz państwo z listy i zadaj pytanie o dostępne dane publiczne.',['Welcome to M&E-AI. Select a country and ask about available public data.','Willkommen bei M&E-AI. Wähle ein Land und frage nach verfügbaren öffentlichen Daten.','Bienvenido a M&E-AI. Selecciona un país y pregunta por los datos públicos disponibles.','欢迎使用 M&E-AI。选择一个国家并询问可用的公开数据。','Bienvenue dans M&E-AI. Choisissez un pays et posez une question sur les données publiques disponibles.','Bem-vindo ao M&E-AI. Escolha um país e pergunte sobre os dados públicos disponíveis.','Добро пожаловать в M&E-AI. Выберите страну и задайте вопрос об открытых данных.','M&E-AIへようこそ。国を選択し、利用可能な公開データについて質問してください。','Benvenuto in M&E-AI. Seleziona un paese e chiedi informazioni sui dati pubblici disponibili.','مرحباً بك في M&E-AI. اختر دولة واسأل عن البيانات العامة المتاحة.']);
+addUI('Witaj w Military and Economy Informations. Wybierz państwo z listy i zadaj pytanie o dostępne dane publiczne.',['Welcome to Military and Economy Informations. Select a country and ask about available public data.','Willkommen bei Military and Economy Informations. Wähle ein Land und frage nach verfügbaren öffentlichen Daten.','Bienvenido a Military and Economy Informations. Selecciona un país y pregunta por los datos públicos disponibles.','欢迎使用 Military and Economy Informations。选择一个国家并询问可用的公开数据。','Bienvenue dans Military and Economy Informations. Choisissez un pays et posez une question sur les données publiques disponibles.','Bem-vindo ao Military and Economy Informations. Escolha um país e pergunte sobre os dados públicos disponíveis.','Добро пожаловать в Military and Economy Informations. Выберите страну и задайте вопрос об открытых данных.','Military and Economy Informationsへようこそ。国を選択し、利用可能な公開データについて質問してください。','Benvenuto in Military and Economy Informations. Seleziona un paese e chiedi informazioni sui dati pubblici disponibili.','مرحباً بك في Military and Economy Informations. اختر دولة واسأل عن البيانات العامة المتاحة.']);
 addUI('Załóż konto lub zaloguj się, aby korzystać z giełdy, wyszukiwania internetowego i własnej historii.',['Create an account or log in to use markets, web search and your personal history.','Erstelle ein Konto oder melde dich an, um Börsen, Websuche und deinen Verlauf zu nutzen.','Crea una cuenta o inicia sesión para usar los mercados, la búsqueda web y tu historial.','注册或登录以使用股市、网络搜索和个人历史记录。','Créez un compte ou connectez-vous pour utiliser les marchés, la recherche web et votre historique.','Crie uma conta ou entre para usar os mercados, a pesquisa na web e seu histórico.','Создайте аккаунт или войдите, чтобы пользоваться биржами, веб-поиском и историей.','市場、ウェブ検索、個人履歴を利用するにはアカウントを作成するかログインしてください。','Crea un account o accedi per usare i mercati, la ricerca web e la cronologia personale.','أنشئ حساباً أو سجّل الدخول لاستخدام الأسواق والبحث على الويب وسجلك الشخصي.']);
 addUI('Projekt edukacyjny • dane mogą być niepełne lub opóźnione',['Educational project • data may be incomplete or delayed','Bildungsprojekt • Daten können unvollständig oder verzögert sein','Proyecto educativo • los datos pueden estar incompletos o retrasados','教育项目 • 数据可能不完整或有延迟','Projet éducatif • les données peuvent être incomplètes ou retardées','Projeto educativo • os dados podem estar incompletos ou atrasados','Учебный проект • данные могут быть неполными или запаздывать','教育プロジェクト • データが不完全または遅延する場合があります','Progetto educativo • i dati potrebbero essere incompleti o in ritardo','مشروع تعليمي • قد تكون البيانات غير مكتملة أو متأخرة']);
-function setLocalizedPlaceholders(){const p={pl:['Wpisz nazwę firmy lub ticker, np. Apple / AAPL','Czego mam poszukać w internecie?','Zapytaj M&E-AI o dane lub informacje...'],en:['Enter company name or ticker, e.g. Apple / AAPL','What should I search for on the web?','Ask M&E-AI about data or information...'],de:['Firmennamen oder Ticker eingeben, z. B. Apple / AAPL','Wonach soll ich im Internet suchen?','Frage M&E-AI nach Daten oder Informationen...'],es:['Escribe el nombre o símbolo, p. ej. Apple / AAPL','¿Qué debo buscar en internet?','Pregunta a M&E-AI sobre datos o información...'],zh:['输入公司名称或股票代码，例如 Apple / AAPL','你想在网上搜索什么？','向 M&E-AI 询问数据或信息…'],fr:['Saisissez le nom ou le symbole, ex. Apple / AAPL','Que dois-je rechercher sur Internet ?','Demandez des données ou des informations à M&E-AI…'],pt:['Digite o nome ou ticker, ex. Apple / AAPL','O que devo pesquisar na internet?','Pergunte ao M&E-AI sobre dados ou informações…'],ru:['Введите название компании или тикер, например Apple / AAPL','Что искать в интернете?','Спросите M&E-AI о данных или информации…'],ja:['会社名またはティッカーを入力（例：Apple / AAPL）','ウェブで何を検索しますか？','データや情報について M&E-AI に質問…'],it:['Inserisci nome o ticker, es. Apple / AAPL','Che cosa devo cercare sul web?','Chiedi a M&E-AI dati o informazioni…'],ar:['أدخل اسم الشركة أو رمزها، مثل Apple / AAPL','ما الذي تريد البحث عنه على الإنترنت؟','اسأل M&E-AI عن البيانات أو المعلومات…']};const a=p[currentLanguage]||p.pl;$('stock-query').placeholder=a[0];$('question').placeholder=a[2];const counterNames={pl:'Np. PlayStation 5 Slim 1 TB',en:'E.g. PlayStation 5 Slim 1 TB',de:'Z. B. PlayStation 5 Slim 1 TB',es:'P. ej. PlayStation 5 Slim 1 TB',zh:'例如 PlayStation 5 Slim 1 TB',fr:'Ex. PlayStation 5 Slim 1 TB',pt:'Ex.: PlayStation 5 Slim 1 TB',ru:'Напр. PlayStation 5 Slim 1 TB',ja:'例：PlayStation 5 Slim 1 TB',it:'Es. PlayStation 5 Slim 1 TB',ar:'مثال: PlayStation 5 Slim 1 TB'};$('counter-name').placeholder=counterNames[currentLanguage]||counterNames.pl;const fx=currentLanguage==='en'?['Base currency or country','Target currency or country']:currentLanguage==='de'?['Basiswährung oder Land','Zielwährung oder Land']:['Waluta lub kraj bazowy','Waluta lub kraj docelowy'];$('currency-base-search').placeholder=fx[0];$('currency-quote-search').placeholder=fx[1];const cp={pl:['Wpisz nazwę państwa, np. Polska','Wpisz nazwę państwa, np. Niemcy'],en:['Type a country, e.g. Poland','Type a country, e.g. Germany'],de:['Land eingeben, z. B. Polen','Land eingeben, z. B. Deutschland'],es:['Escribe un país, p. ej. Polonia','Escribe un país, p. ej. Alemania'],zh:['输入国家，例如波兰','输入国家，例如德国'],fr:['Saisissez un pays, ex. Pologne','Saisissez un pays, ex. Allemagne'],pt:['Digite um país, ex. Polônia','Digite um país, ex. Alemanha'],ru:['Введите страну, например Польша','Введите страну, например Германия'],ja:['国名を入力（例：ポーランド）','国名を入力（例：ドイツ）'],it:['Inserisci un paese, es. Polonia','Inserisci un paese, es. Germania'],ar:['أدخل دولة، مثل بولندا','أدخل دولة، مثل ألمانيا']};const c=cp[currentLanguage]||cp.pl;$('compare-country-a-search').placeholder=c[0];$('compare-country-b-search').placeholder=c[1];}
+function setLocalizedPlaceholders(){const p={pl:['Wpisz nazwę firmy lub ticker, np. Apple / AAPL','Czego mam poszukać w internecie?','Zapytaj Military and Economy Informations o dane lub informacje...'],en:['Enter company name or ticker, e.g. Apple / AAPL','What should I search for on the web?','Ask Military and Economy Informations about data or information...'],de:['Firmennamen oder Ticker eingeben, z. B. Apple / AAPL','Wonach soll ich im Internet suchen?','Frage Military and Economy Informations nach Daten oder Informationen...'],es:['Escribe el nombre o símbolo, p. ej. Apple / AAPL','¿Qué debo buscar en internet?','Pregunta a Military and Economy Informations sobre datos o información...'],zh:['输入公司名称或股票代码，例如 Apple / AAPL','你想在网上搜索什么？','向 Military and Economy Informations 询问数据或信息…'],fr:['Saisissez le nom ou le symbole, ex. Apple / AAPL','Que dois-je rechercher sur Internet ?','Demandez des données ou des informations à Military and Economy Informations…'],pt:['Digite o nome ou ticker, ex. Apple / AAPL','O que devo pesquisar na internet?','Pergunte ao Military and Economy Informations sobre dados ou informações…'],ru:['Введите название компании или тикер, например Apple / AAPL','Что искать в интернете?','Спросите Military and Economy Informations о данных или информации…'],ja:['会社名またはティッカーを入力（例：Apple / AAPL）','ウェブで何を検索しますか？','データや情報について Military and Economy Informations に質問…'],it:['Inserisci nome o ticker, es. Apple / AAPL','Che cosa devo cercare sul web?','Chiedi a Military and Economy Informations dati o informazioni…'],ar:['أدخل اسم الشركة أو رمزها، مثل Apple / AAPL','ما الذي تريد البحث عنه على الإنترنت؟','اسأل Military and Economy Informations عن البيانات أو المعلومات…']};const a=p[currentLanguage]||p.pl;$('stock-query').placeholder=a[0];$('question').placeholder=a[2];const counterNames={pl:'Np. PlayStation 5 Slim 1 TB',en:'E.g. PlayStation 5 Slim 1 TB',de:'Z. B. PlayStation 5 Slim 1 TB',es:'P. ej. PlayStation 5 Slim 1 TB',zh:'例如 PlayStation 5 Slim 1 TB',fr:'Ex. PlayStation 5 Slim 1 TB',pt:'Ex.: PlayStation 5 Slim 1 TB',ru:'Напр. PlayStation 5 Slim 1 TB',ja:'例：PlayStation 5 Slim 1 TB',it:'Es. PlayStation 5 Slim 1 TB',ar:'مثال: PlayStation 5 Slim 1 TB'};$('counter-name').placeholder=counterNames[currentLanguage]||counterNames.pl;const fx=currentLanguage==='en'?['Base currency or country','Target currency or country']:currentLanguage==='de'?['Basiswährung oder Land','Zielwährung oder Land']:['Waluta lub kraj bazowy','Waluta lub kraj docelowy'];$('currency-base-search').placeholder=fx[0];$('currency-quote-search').placeholder=fx[1];const cp={pl:['Wpisz nazwę państwa, np. Polska','Wpisz nazwę państwa, np. Niemcy'],en:['Type a country, e.g. Poland','Type a country, e.g. Germany'],de:['Land eingeben, z. B. Polen','Land eingeben, z. B. Deutschland'],es:['Escribe un país, p. ej. Polonia','Escribe un país, p. ej. Alemania'],zh:['输入国家，例如波兰','输入国家，例如德国'],fr:['Saisissez un pays, ex. Pologne','Saisissez un pays, ex. Allemagne'],pt:['Digite um país, ex. Polônia','Digite um país, ex. Alemanha'],ru:['Введите страну, например Польша','Введите страну, например Германия'],ja:['国名を入力（例：ポーランド）','国名を入力（例：ドイツ）'],it:['Inserisci un paese, es. Polonia','Inserisci un paese, es. Germania'],ar:['أدخل دولة، مثل بولندا','أدخل دولة، مثل ألمانيا']};const c=cp[currentLanguage]||cp.pl;$('compare-country-a-search').placeholder=c[0];$('compare-country-b-search').placeholder=c[1];}
 let currentLanguage=localStorage.getItem('mai-language')||'en';
 function tr(text){return (UI_TEXT[text]&&UI_TEXT[text][currentLanguage])||text;}
 function localizeCountryName(value){const codes={'Bermuda':'BM','United States':'US','United Kingdom':'GB','Germany':'DE','France':'FR','Poland':'PL','Japan':'JP','China':'CN','Canada':'CA','Australia':'AU','Netherlands':'NL','Switzerland':'CH','Ireland':'IE','Luxembourg':'LU','Singapore':'SG','Cayman Islands':'KY','Jersey':'JE','Guernsey':'GG','Isle of Man':'IM'};const code=codes[value];if(code){try{return new Intl.DisplayNames([currentLanguage],{type:'region'}).of(code)||value;}catch(e){}}return value;}
@@ -1832,7 +1814,7 @@ $('country-search').addEventListener('keydown',e=>{if(e.key==='Escape')$('countr
 document.addEventListener('click',e=>{if(!e.target.closest('.country-autocomplete'))$('country-suggestions').hidden=true;});
 async function loadCountries(){
  try{
-  const response=await fetch('/api/countries'); if(!response.ok)throw Error('countries');
+  const response=await fetch('/api/countries',{signal:AbortSignal.timeout(9000)}); if(!response.ok)throw Error('countries');
   const rows=await response.json();if(!Array.isArray(rows)||!rows.length)throw Error('empty country list');
   countryRows=rows;renderCountryOptions();fillCompareCountries();
   $('country-count').textContent=(currentLanguage==='pl'?'Państwa i gospodarki w katalogu World Bank: ':currentLanguage==='en'?'Countries and economies in World Bank catalog: ':'Countries in World Bank catalog: ')+rows.length;
@@ -1940,7 +1922,7 @@ async function loadComparison(forceRefresh=false){
  const a=$('compare-country-a')?.value,b=$('compare-country-b')?.value;if(!a||!b)return;
  const token=++compareRequestToken;$('comparison-status').textContent=currentLanguage==='en'?'Refreshing country data…':'Odświeżanie danych obu państw…';
  try{
-  const suffix=forceRefresh?'?refresh=1':'';const [ra,rb]=await Promise.all([fetch('/api/country/'+encodeURIComponent(a)+suffix),fetch('/api/country/'+encodeURIComponent(b)+suffix)]);
+  const suffix=forceRefresh?'?refresh=1':'';const [ra,rb]=await Promise.all([fetch('/api/country/'+encodeURIComponent(a)+suffix,{signal:AbortSignal.timeout(18000)}),fetch('/api/country/'+encodeURIComponent(b)+suffix,{signal:AbortSignal.timeout(18000)})]);
   const [da,db]=await Promise.all([ra.json(),rb.json()]);if(!ra.ok||!rb.ok)throw Error(da.error||db.error||'Nie udało się pobrać danych państw.');if(token!==compareRequestToken)return;
   const root=$('comparison-columns');renderComparisonTable(root,da,db);
   const updated={pl:'Porównanie zaktualizowane.',en:'Comparison updated.',de:'Vergleich aktualisiert.',es:'Comparación actualizada.',zh:'比较已更新。',fr:'Comparaison mise à jour.',pt:'Comparação atualizada.',ru:'Сравнение обновлено.',ja:'比較を更新しました。',it:'Confronto aggiornato.',ar:'تم تحديث المقارنة.'};const qa=da.data_quality||{},qb=db.data_quality||{};const quality=currentLanguage==='en'?` Data availability: ${qa.available??'—'}/${qa.total??'—'} and ${qb.available??'—'}/${qb.total??'—'} indicators.`:` Dostępność: ${qa.available??'—'}/${qa.total??'—'} i ${qb.available??'—'}/${qb.total??'—'} wskaźników.`;$('comparison-status').textContent=updated[currentLanguage]+quality+' '+tr('Stolica jest pod nazwą każdego państwa i nie jest punktowana.');
@@ -1958,7 +1940,7 @@ async function loadCountry(forceRefresh=false){
  if(!country.value)return;
  $('country-title').textContent=country.options[country.selectedIndex]?.text||'';
  try{
-  const response=await fetch('/api/country/'+country.value+(forceRefresh?'?refresh=1':'')),data=await response.json();if(!response.ok)throw Error(data.error||'country');
+  const response=await fetch('/api/country/'+country.value+(forceRefresh?'?refresh=1':''),{signal:AbortSignal.timeout(18000)}),data=await response.json();if(!response.ok)throw Error(data.error||'country');
   const quality=data.data_quality||{};const qText=currentLanguage==='en'?`Data loaded: ${quality.available??'—'}/${quality.total??'—'} indicators.`:`Pobrano: ${quality.available??'—'}/${quality.total??'—'} wskaźników.`;$('country-data-status').textContent=qText+(quality.fetch_errors?.length?(currentLanguage==='en'?' Some sources timed out; cached values are used where available.':' Część źródeł nie odpowiedziała; wykorzystano ostatnie dostępne wartości.'):'');
   $('population').textContent=data.population?fmt(data.population.value):'Brak danych';$('population-year').textContent=data.population?tr('Rok:')+' '+data.population.year+(data.population.source?' · '+data.population.source:''):tr('Brak danych');
   $('gdp').textContent=data.gdp?money(data.gdp.value):'Brak danych';$('gdp-year').textContent=data.gdp?tr('Rok:')+' '+data.gdp.year:tr('Brak danych');
@@ -1973,6 +1955,7 @@ async function loadCountry(forceRefresh=false){
   $('land-area').textContent=data.land_area?fmt(data.land_area.value):'Brak danych';$('land-area-year').textContent=data.land_area?tr('Rok:')+' '+data.land_area.year:tr('Brak danych');
   
   renderEconomy(data);
+  if(quality.loading){$('country-data-status').textContent='Źródła danych odpowiadają wolno — pobieranie trwa w tle. Widok pozostaje dostępny.';setTimeout(()=>loadCountry(),8000);}
  }catch(error){$('country-data-status').textContent=(error.message||tr('Nie udało się pobrać danych. Spróbuj ponownie.'))+' · '+tr('Poprzednio wyświetlone wartości pozostają widoczne.');}
 }
 country.addEventListener('change',()=>{$('country-search').value=country.options[country.selectedIndex]?.text||'';loadCountry();loadCatalog();});
@@ -1984,9 +1967,9 @@ async function askAssistant(message){
 }
 function addBubble(message,who){const element=document.createElement('div');element.className='bubble '+who;element.textContent=message;$('chatlog').appendChild(element);$('chatlog').scrollTop=$('chatlog').scrollHeight;}
 
-// M&E-AI profile, currency and market widgets
+// Military and Economy Informations profile, currency and market widgets
 let currencyChartState=null;function drawSimpleChart(canvasId, points, label){const c=$(canvasId);if(!c)return;const ctx=c.getContext('2d'),w=c.clientWidth||700,h=c.clientHeight||320,dpr=window.devicePixelRatio||1;c.width=w*dpr;c.height=h*dpr;ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);if(!points.length){ctx.fillStyle='#9aabb5';ctx.fillText('Brak danych wykresu',12,24);currencyChartState=null;return;}const vals=points.map(x=>Number(x.close)).filter(Number.isFinite),min=Math.min(...vals),max=Math.max(...vals),span=max-min||Math.max(Math.abs(max)*.01,1),plot={left:64,right:w-18,top:22,bottom:h-48};const xAt=i=>plot.left+i*(plot.right-plot.left)/Math.max(1,points.length-1),yAt=v=>plot.bottom-(v-min)/span*(plot.bottom-plot.top);ctx.font='10px sans-serif';ctx.strokeStyle='#293a44';ctx.fillStyle='#a9bac4';ctx.lineWidth=1;for(let i=0;i<5;i++){const y=plot.top+i*(plot.bottom-plot.top)/4;ctx.beginPath();ctx.moveTo(plot.left,y);ctx.lineTo(plot.right,y);ctx.stroke();ctx.fillText((max-span*i/4).toLocaleString(currentLanguage,{maximumFractionDigits:5}),3,y+3);}for(let i=0;i<5;i++){const index=Math.round(i*(points.length-1)/4),x=xAt(index);ctx.beginPath();ctx.moveTo(x,plot.top);ctx.lineTo(x,plot.bottom);ctx.stroke();ctx.fillText(String(points[index].date||'').slice(0,10),Math.max(plot.left,x-22),plot.bottom+17);}ctx.strokeStyle='#69e0bd';ctx.lineWidth=2;ctx.beginPath();points.forEach((p,i)=>{const x=xAt(i),y=yAt(Number(p.close));i?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.stroke();ctx.fillStyle='#eaf1f5';ctx.fillText(label,plot.left,13);currencyChartState={points,plot,xAt,yAt};}const currencyCanvas=$('currency-chart');currencyCanvas.addEventListener('mousemove',e=>{if(!currencyChartState)return;const g=currencyChartState,rect=currencyCanvas.getBoundingClientRect(),x=e.clientX-rect.left;if(x<g.plot.left||x>g.plot.right)return;const idx=Math.max(0,Math.min(g.points.length-1,Math.round((x-g.plot.left)/(g.plot.right-g.plot.left)*(g.points.length-1)))),p=g.points[idx],ctx=currencyCanvas.getContext('2d'),dpr=devicePixelRatio||1;ctx.save();ctx.setTransform(dpr,0,0,dpr,0,0);drawSimpleChart('currency-chart',g.points,'');const now=currencyChartState,px=now.xAt(idx),py=now.yAt(Number(p.close));ctx.strokeStyle='#d5e5e9';ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(px,now.plot.top);ctx.lineTo(px,now.plot.bottom);ctx.moveTo(now.plot.left,py);ctx.lineTo(now.plot.right,py);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle='#eaf1f5';ctx.fillText((p.date||'')+' · '+Number(p.close).toLocaleString(currentLanguage,{maximumFractionDigits:6}),Math.min(now.plot.right-170,Math.max(now.plot.left,px+8)),Math.max(now.plot.top+12,py-8));ctx.restore();});currencyCanvas.addEventListener('mouseleave',()=>{if(currencyChartState)drawSimpleChart('currency-chart',currencyChartState.points,'');});
-async function loadCurrencies(){try{const r=await fetch('/api/currencies');const a=await r.json();['base','quote'].forEach((which,i)=>{const el=$('currency-'+which);el.innerHTML='';a.forEach(x=>{const o=document.createElement('option');o.value=x.code;o.textContent=x.code+' — '+x.name;el.append(o)});el.value=i?'PLN':'EUR';const dl=$('currency-options-'+which);dl.innerHTML='';a.forEach(x=>{const o=document.createElement('option');o.value=x.code+' — '+x.name;dl.append(o);});});const cdl=$('converter-currency-list');if(cdl){cdl.innerHTML='';a.forEach(x=>{const o=document.createElement('option');o.value=x.code;o.label=x.name;cdl.append(o);});}}catch(e){}}
+async function loadCurrencies(){try{const r=await fetch('/api/currencies',{signal:AbortSignal.timeout(7000)});const a=await r.json();['base','quote'].forEach((which,i)=>{const el=$('currency-'+which);el.innerHTML='';a.forEach(x=>{const o=document.createElement('option');o.value=x.code;o.textContent=x.code+' — '+x.name;el.append(o)});el.value=i?'PLN':'EUR';const dl=$('currency-options-'+which);dl.innerHTML='';a.forEach(x=>{const o=document.createElement('option');o.value=x.code+' — '+x.name;dl.append(o);});});const cdl=$('converter-currency-list');if(cdl){cdl.innerHTML='';a.forEach(x=>{const o=document.createElement('option');o.value=x.code;o.label=x.name;cdl.append(o);});}}catch(e){}}
 function converterMessage(key){const m={loading:{en:'Fetching the latest available reference rate…',de:'Aktueller verfügbarer Referenzkurs wird geladen…',es:'Cargando el último tipo de cambio de referencia disponible…',zh:'正在获取最新可用参考汇率…',fr:'Récupération du dernier taux de référence disponible…',pl:'Pobieranie najnowszego dostępnego kursu referencyjnego…',pt:'A obter a taxa de referência mais recente…',ru:'Загрузка последнего доступного справочного курса…',ja:'最新の参考為替レートを取得しています…',it:'Recupero dell’ultimo tasso di riferimento disponibile…',ar:'جارٍ جلب أحدث سعر مرجعي متاح…'},invalid:{en:'Enter a valid amount greater than zero.',de:'Gib einen gültigen Betrag größer als null ein.',es:'Introduce una cantidad válida mayor que cero.',zh:'请输入大于零的有效金额。',fr:'Saisissez un montant valide supérieur à zéro.',pl:'Wpisz prawidłową kwotę większą od zera.',pt:'Introduza um valor válido superior a zero.',ru:'Введите корректную сумму больше нуля.',ja:'0より大きい有効な金額を入力してください。',it:'Inserisci un importo valido maggiore di zero.',ar:'أدخل مبلغاً صالحاً أكبر من الصفر.'},currency:{en:'Enter valid three-letter currency codes or choose a suggestion.',de:'Gib gültige dreistellige Währungscodes ein oder wähle einen Vorschlag.',es:'Introduce códigos de moneda válidos de tres letras o elige una sugerencia.',zh:'请输入有效的三位货币代码或选择建议项。',fr:'Saisissez des codes de devise valides à trois lettres ou choisissez une suggestion.',pl:'Wpisz poprawne trzyliterowe kody walut lub wybierz podpowiedź.',pt:'Introduza códigos de moeda válidos de três letras ou escolha uma sugestão.',ru:'Введите корректные трёхбуквенные коды валют или выберите подсказку.',ja:'有効な3文字の通貨コードを入力するか候補を選択してください。',it:'Inserisci codici valuta validi di tre lettere o scegli un suggerimento.',ar:'أدخل رموز عملات صحيحة من ثلاثة أحرف أو اختر اقتراحاً.'},result:{en:'CONVERSION RESULT',de:'UMRECHNUNGSERGEBNIS',es:'RESULTADO DE LA CONVERSIÓN',zh:'换算结果',fr:'RÉSULTAT DE LA CONVERSION',pl:'WYNIK PRZELICZENIA',pt:'RESULTADO DA CONVERSÃO',ru:'РЕЗУЛЬТАТ КОНВЕРТАЦИИ',ja:'換算結果',it:'RISULTATO DELLA CONVERSIONE',ar:'نتيجة التحويل'},rate:{en:'Reference rate',de:'Referenzkurs',es:'Tipo de cambio de referencia',zh:'参考汇率',fr:'Taux de référence',pl:'Kurs referencyjny',pt:'Taxa de referência',ru:'Справочный курс',ja:'参考レート',it:'Tasso di riferimento',ar:'سعر مرجعي'}};return (m[key]&&m[key][currentLanguage])||m[key]?.en||key;}
 async function runCurrencyConverter(){const amount=Number($('converter-amount').value),from=matchCurrency($('converter-from').value)||$('converter-from').value.trim().toUpperCase(),to=matchCurrency($('converter-to').value)||$('converter-to').value.trim().toUpperCase(),out=$('converter-result');const label=out.querySelector('.converter-result-label'),value=out.querySelector('.converter-result-value'),meta=out.querySelector('.converter-result-meta');if(!Number.isFinite(amount)||amount<=0){label.textContent=converterMessage('result');value.textContent=converterMessage('invalid');meta.textContent='';return;}if(!/^[A-Z]{3}$/.test(from)||!/^[A-Z]{3}$/.test(to)){label.textContent=converterMessage('result');value.textContent=converterMessage('currency');meta.textContent='';return;}label.textContent=converterMessage('result');value.textContent=converterMessage('loading');meta.textContent=from+' → '+to;try{const r=await fetch('/api/currency/history?base='+encodeURIComponent(from)+'&quote='+encodeURIComponent(to));const d=await r.json();if(!r.ok)throw Error(d.error||'Exchange rate unavailable');const converted=amount*Number(d.rate);value.textContent=converted.toLocaleString(currentLanguage==='zh'?'zh-CN':currentLanguage,{maximumFractionDigits:4})+' '+to;meta.textContent=amount.toLocaleString(currentLanguage==='zh'?'zh-CN':currentLanguage)+' '+from+'  ·  '+converterMessage('rate')+': 1 '+from+' = '+Number(d.rate).toLocaleString(currentLanguage,{maximumFractionDigits:6})+' '+to+'  ·  '+(d.last_updated||'latest available');}catch(e){const unavailable={en:'Exchange rate is temporarily unavailable. Please try again later.',de:'Der Wechselkurs ist vorübergehend nicht verfügbar. Bitte versuche es später erneut.',es:'El tipo de cambio no está disponible temporalmente. Inténtalo de nuevo más tarde.',zh:'汇率暂时不可用，请稍后重试。',fr:'Le taux de change est temporairement indisponible. Réessayez plus tard.',pl:'Kurs walutowy jest chwilowo niedostępny. Spróbuj ponownie później.',pt:'A taxa de câmbio está temporariamente indisponível. Tente novamente mais tarde.',ru:'Курс временно недоступен. Повторите попытку позже.',ja:'為替レートを一時的に取得できません。後でもう一度お試しください。',it:'Il tasso di cambio non è temporaneamente disponibile. Riprova più tardi.',ar:'سعر الصرف غير متاح مؤقتاً. يرجى المحاولة لاحقاً.'};value.textContent=unavailable[currentLanguage]||unavailable.en;meta.textContent='';}}
 $('converter-run').addEventListener('click',runCurrencyConverter);$('converter-swap').addEventListener('click',()=>{const a=$('converter-from'),b=$('converter-to'),v=a.value;a.value=b.value;b.value=v;});['converter-amount','converter-from','converter-to'].forEach(id=>$(id).addEventListener('keydown',e=>{if(e.key==='Enter')runCurrencyConverter();}));
@@ -2191,15 +2174,6 @@ CURRENCY_CATALOG_AT=0
 def currency_catalog():
     global CURRENCY_CATALOG_CACHE,CURRENCY_CATALOG_AT
     if CURRENCY_CATALOG_CACHE is not None and time.time()-CURRENCY_CATALOG_AT<86400:return CURRENCY_CATALOG_CACHE
-    try:
-        rows=fetch_json("https://api.frankfurter.dev/v2/currencies",timeout=12)
-        remote={}
-        for item in rows:
-            code=str(item.get("iso_code") or item.get("code") or "").upper()
-            name=str(item.get("name") or item.get("currency") or code)
-            if code and len(code)==3:remote[code]=name
-        if remote:CURRENCIES.update(remote)
-    except Exception:pass
     CURRENCY_CATALOG_CACHE=[{"code":k,"name":v} for k,v in sorted(CURRENCIES.items())]
     CURRENCY_CATALOG_AT=time.time();return CURRENCY_CATALOG_CACHE
 
@@ -2392,7 +2366,25 @@ class MilitaryAIHandler(BaseHTTPRequestHandler):
                 for indicator in INDICATORS.values():
                     INDICATOR_VALUE_CACHE.pop((code, indicator), None)
                     INDICATOR_FETCH_ERRORS.pop((code, indicator), None)
-            data = country_data(code)
+            data = COUNTRY_DATA_CACHE.get(code)
+            if data:
+                data = data[1]
+            else:
+                job = COUNTRY_DATA_JOBS.get(code)
+                if job is None or (job.done() and job.exception() is not None):
+                    job = COUNTRY_REQUEST_POOL.submit(country_data, code)
+                    COUNTRY_DATA_JOBS[code] = job
+                if job.done():
+                    try:
+                        data = job.result()
+                    except Exception as exc:
+                        print(f"[COUNTRY DATA ERROR] {code}: {type(exc).__name__}: {exc}")
+                        data = country_data_placeholder(code)
+                else:
+                    try:
+                        data = job.result(timeout=7)
+                    except Exception:
+                        data = country_data_placeholder(code)
             if data is None:
                 json_response(self, {"error": "Nieznane państwo"}, 404)
             else:
@@ -2460,7 +2452,7 @@ class MilitaryAIHandler(BaseHTTPRequestHandler):
                 json_response(self, {"error": "Wpisz dłuższe zapytanie."}, 400)
                 return
             if is_restricted_search(query):
-                json_response(self, {"error": "M&E-AI nie wyszukuje instrukcji, zakupu ani używania broni lub treści ułatwiających przemoc. Możesz pytać o ogólną historię, bezpieczeństwo i publiczne dane państw."}, 403)
+                json_response(self, {"error": "Military and Economy Informations nie wyszukuje instrukcji, zakupu ani używania broni lub treści ułatwiających przemoc. Możesz pytać o ogólną historię, bezpieczeństwo i publiczne dane państw."}, 403)
                 return
             try:
                 result = brave_context(query)
@@ -2681,7 +2673,7 @@ class MilitaryAIHandler(BaseHTTPRequestHandler):
         # Wspólny asystent sam korzysta z sieci dla pytań o aktualne fakty.
         if should_search_web(question_original) or body.get("web_search"):
             if is_restricted_search(question_original):
-                json_response(self, {"answer": "M&E-AI nie wyszukuje instrukcji, zakupu ani używania broni lub treści ułatwiających przemoc. Mogę pomóc w ogólnej historii, bezpieczeństwie i publicznych danych państw."}, 403)
+                json_response(self, {"answer": "Military and Economy Informations nie wyszukuje instrukcji, zakupu ani używania broni lub treści ułatwiających przemoc. Mogę pomóc w ogólnej historii, bezpieczeństwie i publicznych danych państw."}, 403)
                 return
             try:
                 result = brave_context(question_original, language)
@@ -2700,17 +2692,17 @@ class MilitaryAIHandler(BaseHTTPRequestHandler):
 
         country_name = country_display or data["name"]
         labels = {
-            "pl": {"no":"Brak danych w World Bank","year":"rok","population":"Ludność","gdp":"PKB","growth":"Wzrost PKB","gdp_pc":"PKB na mieszkańca","inflation":"Inflacja CPI","unemployment":"Bezrobocie","exports":"Eksport towarów i usług","imports":"Import towarów i usług","debt":"Dług publiczny","fdi":"Inwestycje zagraniczne netto","agriculture":"Rolnictwo — udział w PKB","industry":"Przemysł — udział w PKB","services":"Usługi — udział w PKB","military":"Wydatki wojskowe","military_usd":"Wydatki wojskowe w USD","personnel":"Personel wojskowy","area":"Powierzchnia","capital":"Stolica","region":"Region","ratio":"Personel na 1000 mieszkańców","economy":"GOSPODARKA","source":"Źródło: World Bank. Każdy wskaźnik ma swój rok obserwacji.","missing":"Brakujące obserwacje są oznaczone jako brak danych.","help":"M&E-AI może pokazać publiczne dane o ludności, PKB, gospodarce, wydatkach wojskowych i personelu. Włącz opcję wyszukiwania internetowego, aby sprawdzić informacje spoza bazy danych."},
-            "en": {"no":"No data in World Bank","year":"year","population":"Population","gdp":"GDP","growth":"GDP growth","gdp_pc":"GDP per capita","inflation":"CPI inflation","unemployment":"Unemployment","exports":"Exports of goods and services","imports":"Imports of goods and services","debt":"Public debt","fdi":"Net foreign investment","agriculture":"Agriculture share of GDP","industry":"Industry share of GDP","services":"Services share of GDP","military":"Military spending","military_usd":"Military spending in USD","personnel":"Military personnel","area":"Land area","capital":"Capital","region":"Region","ratio":"Personnel per 1,000 residents","economy":"ECONOMY","source":"Source: World Bank. Each indicator has its own observation year.","missing":"Missing observations are marked as no data.","help":"M&E-AI can show public data on population, GDP, the economy, military spending and personnel. Enable web search to look beyond the database."},
-            "de": {"no":"Keine Daten bei der Weltbank","year":"Jahr","population":"Bevölkerung","gdp":"BIP","growth":"BIP-Wachstum","gdp_pc":"BIP pro Kopf","inflation":"CPI-Inflation","unemployment":"Arbeitslosigkeit","exports":"Waren- und Dienstleistungsexporte","imports":"Waren- und Dienstleistungsimporte","debt":"Staatsverschuldung","fdi":"Nettoauslandsinvestitionen","agriculture":"Landwirtschaftsanteil am BIP","industry":"Industrieanteil am BIP","services":"Dienstleistungsanteil am BIP","military":"Militärausgaben","military_usd":"Militärausgaben in USD","personnel":"Militärpersonal","area":"Fläche","capital":"Hauptstadt","region":"Region","ratio":"Personal je 1.000 Einwohner","economy":"WIRTSCHAFT","source":"Quelle: Weltbank. Jeder Indikator hat ein eigenes Beobachtungsjahr.","missing":"Fehlende Beobachtungen sind als keine Daten markiert.","help":"M&E-AI zeigt öffentliche Daten zu Bevölkerung, BIP, Wirtschaft, Militärausgaben und Personal. Aktiviere die Websuche für weitere Informationen."},
-            "es": {"no":"Sin datos en el Banco Mundial","year":"año","population":"Población","gdp":"PIB","growth":"Crecimiento del PIB","gdp_pc":"PIB per cápita","inflation":"Inflación IPC","unemployment":"Desempleo","exports":"Exportaciones de bienes y servicios","imports":"Importaciones de bienes y servicios","debt":"Deuda pública","fdi":"Inversión extranjera neta","agriculture":"Agricultura / PIB","industry":"Industria / PIB","services":"Servicios / PIB","military":"Gasto militar","military_usd":"Gasto militar en USD","personnel":"Personal militar","area":"Superficie","capital":"Capital","region":"Región","ratio":"Personal por cada 1.000 habitantes","economy":"ECONOMÍA","source":"Fuente: Banco Mundial. Cada indicador tiene su propio año de observación.","missing":"Los datos no disponibles se indican como tales.","help":"M&E-AI muestra datos públicos de población, PIB, economía, gasto militar y personal. Activa la búsqueda web para consultar más información."},
-            "fr": {"no":"Aucune donnée dans la Banque mondiale","year":"année","population":"Population","gdp":"PIB","growth":"Croissance du PIB","gdp_pc":"PIB par habitant","inflation":"Inflation IPC","unemployment":"Chômage","exports":"Exportations de biens et services","imports":"Importations de biens et services","debt":"Dette publique","fdi":"Investissements étrangers nets","agriculture":"Agriculture / PIB","industry":"Industrie / PIB","services":"Services / PIB","military":"Dépenses militaires","military_usd":"Dépenses militaires en USD","personnel":"Personnel militaire","area":"Superficie","capital":"Capitale","region":"Région","ratio":"Personnel pour 1 000 habitants","economy":"ÉCONOMIE","source":"Source : Banque mondiale. Chaque indicateur possède sa propre année d’observation.","missing":"Les observations manquantes sont indiquées comme données absentes.","help":"M&E-AI présente des données publiques sur la population, le PIB, l’économie, les dépenses militaires et le personnel. Activez la recherche web pour aller plus loin."},
-            "zh": {"no":"世界银行暂无数据","year":"年份","population":"人口","gdp":"国内生产总值","growth":"GDP增长","gdp_pc":"人均GDP","inflation":"CPI通胀","unemployment":"失业率","exports":"商品和服务出口","imports":"商品和服务进口","debt":"公共债务","fdi":"净外国投资","agriculture":"农业占GDP比重","industry":"工业占GDP比重","services":"服务业占GDP比重","military":"军事支出","military_usd":"军事支出（美元）","personnel":"军事人员","area":"国土面积","capital":"首都","region":"地区","ratio":"每千名居民对应人员","economy":"经济","source":"来源：世界银行。每项指标均有自己的观测年份。","missing":"缺失的观测值标记为暂无数据。","help":"M&E-AI可显示人口、GDP、经济、军事支出和人员的公开数据。启用网络搜索可查询数据库以外的信息。"},
-            "pt": {"no":"Sem dados no Banco Mundial","year":"ano","population":"População","gdp":"PIB","growth":"Crescimento do PIB","gdp_pc":"PIB per capita","inflation":"Inflação IPC","unemployment":"Desemprego","exports":"Exportações de bens e serviços","imports":"Importações de bens e serviços","debt":"Dívida pública","fdi":"Investimento estrangeiro líquido","agriculture":"Agricultura / PIB","industry":"Indústria / PIB","services":"Serviços / PIB","military":"Gastos militares","military_usd":"Gastos militares em USD","personnel":"Pessoal militar","area":"Área territorial","capital":"Capital","region":"Região","ratio":"Pessoal por 1.000 habitantes","economy":"ECONOMIA","source":"Fonte: Banco Mundial. Cada indicador tem seu próprio ano de observação.","missing":"Observações ausentes são marcadas como sem dados.","help":"M&E-AI apresenta dados públicos sobre população, PIB, economia, gastos militares e pessoal. Ative a pesquisa na web para consultar outras informações."},
-            "ru": {"no":"Нет данных Всемирного банка","year":"год","population":"Население","gdp":"ВВП","growth":"Рост ВВП","gdp_pc":"ВВП на душу населения","inflation":"Инфляция ИПЦ","unemployment":"Безработица","exports":"Экспорт товаров и услуг","imports":"Импорт товаров и услуг","debt":"Государственный долг","fdi":"Чистые иностранные инвестиции","agriculture":"Сельское хозяйство / ВВП","industry":"Промышленность / ВВП","services":"Услуги / ВВП","military":"Военные расходы","military_usd":"Военные расходы в USD","personnel":"Военный персонал","area":"Площадь","capital":"Столица","region":"Регион","ratio":"Персонал на 1000 жителей","economy":"ЭКОНОМИКА","source":"Источник: Всемирный банк. Для каждого показателя указан свой год наблюдения.","missing":"Отсутствующие наблюдения отмечены как нет данных.","help":"M&E-AI показывает открытые данные о населении, ВВП, экономике, военных расходах и персонале. Включите веб-поиск для дополнительной информации."},
-            "ja": {"no":"世界銀行のデータなし","year":"年","population":"人口","gdp":"GDP","growth":"GDP成長率","gdp_pc":"一人当たりGDP","inflation":"CPIインフレ率","unemployment":"失業率","exports":"財・サービスの輸出","imports":"財・サービスの輸入","debt":"公的債務","fdi":"純対外投資","agriculture":"農業 / GDP","industry":"産業 / GDP","services":"サービス / GDP","military":"軍事支出","military_usd":"軍事支出（USD）","personnel":"軍人","area":"面積","capital":"首都","region":"地域","ratio":"住民1,000人あたりの人員","economy":"経済","source":"出典：世界銀行。各指標には個別の観測年があります。","missing":"欠損している観測値はデータなしと表示されます。","help":"M&E-AIは人口、GDP、経済、軍事支出、人員の公開データを表示します。追加情報にはウェブ検索を有効にしてください。"},
-            "it": {"no":"Nessun dato nella Banca Mondiale","year":"anno","population":"Popolazione","gdp":"PIL","growth":"Crescita del PIL","gdp_pc":"PIL pro capite","inflation":"Inflazione IPC","unemployment":"Disoccupazione","exports":"Esportazioni di beni e servizi","imports":"Importazioni di beni e servizi","debt":"Debito pubblico","fdi":"Investimenti esteri netti","agriculture":"Agricoltura / PIL","industry":"Industria / PIL","services":"Servizi / PIL","military":"Spesa militare","military_usd":"Spesa militare in USD","personnel":"Personale militare","area":"Superficie","capital":"Capitale","region":"Regione","ratio":"Personale per 1.000 abitanti","economy":"ECONOMIA","source":"Fonte: Banca Mondiale. Ogni indicatore ha il proprio anno di osservazione.","missing":"Le osservazioni mancanti sono indicate come dati assenti.","help":"M&E-AI mostra dati pubblici su popolazione, PIL, economia, spesa militare e personale. Attiva la ricerca web per ulteriori informazioni."},
-            "ar": {"no":"لا توجد بيانات في البنك الدولي","year":"السنة","population":"السكان","gdp":"الناتج المحلي الإجمالي","growth":"نمو الناتج المحلي","gdp_pc":"الناتج للفرد","inflation":"تضخم أسعار المستهلك","unemployment":"البطالة","exports":"صادرات السلع والخدمات","imports":"واردات السلع والخدمات","debt":"الدين العام","fdi":"صافي الاستثمار الأجنبي","agriculture":"الزراعة / الناتج المحلي","industry":"الصناعة / الناتج المحلي","services":"الخدمات / الناتج المحلي","military":"الإنفاق العسكري","military_usd":"الإنفاق العسكري بالدولار","personnel":"الأفراد العسكريون","area":"المساحة","capital":"العاصمة","region":"المنطقة","ratio":"الأفراد لكل ١٠٠٠ نسمة","economy":"الاقتصاد","source":"المصدر: البنك الدولي. لكل مؤشر سنة رصد خاصة به.","missing":"تُعرض البيانات غير المتاحة على أنها غير متوفرة.","help":"يعرض M&E-AI بيانات عامة عن السكان والناتج المحلي والاقتصاد والإنفاق العسكري والأفراد. فعّل البحث على الويب للحصول على معلومات إضافية."}
+            "pl": {"no":"Brak danych w World Bank","year":"rok","population":"Ludność","gdp":"PKB","growth":"Wzrost PKB","gdp_pc":"PKB na mieszkańca","inflation":"Inflacja CPI","unemployment":"Bezrobocie","exports":"Eksport towarów i usług","imports":"Import towarów i usług","debt":"Dług publiczny","fdi":"Inwestycje zagraniczne netto","agriculture":"Rolnictwo — udział w PKB","industry":"Przemysł — udział w PKB","services":"Usługi — udział w PKB","military":"Wydatki wojskowe","military_usd":"Wydatki wojskowe w USD","personnel":"Personel wojskowy","area":"Powierzchnia","capital":"Stolica","region":"Region","ratio":"Personel na 1000 mieszkańców","economy":"GOSPODARKA","source":"Źródło: World Bank. Każdy wskaźnik ma swój rok obserwacji.","missing":"Brakujące obserwacje są oznaczone jako brak danych.","help":"Military and Economy Informations może pokazać publiczne dane o ludności, PKB, gospodarce, wydatkach wojskowych i personelu. Włącz opcję wyszukiwania internetowego, aby sprawdzić informacje spoza bazy danych."},
+            "en": {"no":"No data in World Bank","year":"year","population":"Population","gdp":"GDP","growth":"GDP growth","gdp_pc":"GDP per capita","inflation":"CPI inflation","unemployment":"Unemployment","exports":"Exports of goods and services","imports":"Imports of goods and services","debt":"Public debt","fdi":"Net foreign investment","agriculture":"Agriculture share of GDP","industry":"Industry share of GDP","services":"Services share of GDP","military":"Military spending","military_usd":"Military spending in USD","personnel":"Military personnel","area":"Land area","capital":"Capital","region":"Region","ratio":"Personnel per 1,000 residents","economy":"ECONOMY","source":"Source: World Bank. Each indicator has its own observation year.","missing":"Missing observations are marked as no data.","help":"Military and Economy Informations can show public data on population, GDP, the economy, military spending and personnel. Enable web search to look beyond the database."},
+            "de": {"no":"Keine Daten bei der Weltbank","year":"Jahr","population":"Bevölkerung","gdp":"BIP","growth":"BIP-Wachstum","gdp_pc":"BIP pro Kopf","inflation":"CPI-Inflation","unemployment":"Arbeitslosigkeit","exports":"Waren- und Dienstleistungsexporte","imports":"Waren- und Dienstleistungsimporte","debt":"Staatsverschuldung","fdi":"Nettoauslandsinvestitionen","agriculture":"Landwirtschaftsanteil am BIP","industry":"Industrieanteil am BIP","services":"Dienstleistungsanteil am BIP","military":"Militärausgaben","military_usd":"Militärausgaben in USD","personnel":"Militärpersonal","area":"Fläche","capital":"Hauptstadt","region":"Region","ratio":"Personal je 1.000 Einwohner","economy":"WIRTSCHAFT","source":"Quelle: Weltbank. Jeder Indikator hat ein eigenes Beobachtungsjahr.","missing":"Fehlende Beobachtungen sind als keine Daten markiert.","help":"Military and Economy Informations zeigt öffentliche Daten zu Bevölkerung, BIP, Wirtschaft, Militärausgaben und Personal. Aktiviere die Websuche für weitere Informationen."},
+            "es": {"no":"Sin datos en el Banco Mundial","year":"año","population":"Población","gdp":"PIB","growth":"Crecimiento del PIB","gdp_pc":"PIB per cápita","inflation":"Inflación IPC","unemployment":"Desempleo","exports":"Exportaciones de bienes y servicios","imports":"Importaciones de bienes y servicios","debt":"Deuda pública","fdi":"Inversión extranjera neta","agriculture":"Agricultura / PIB","industry":"Industria / PIB","services":"Servicios / PIB","military":"Gasto militar","military_usd":"Gasto militar en USD","personnel":"Personal militar","area":"Superficie","capital":"Capital","region":"Región","ratio":"Personal por cada 1.000 habitantes","economy":"ECONOMÍA","source":"Fuente: Banco Mundial. Cada indicador tiene su propio año de observación.","missing":"Los datos no disponibles se indican como tales.","help":"Military and Economy Informations muestra datos públicos de población, PIB, economía, gasto militar y personal. Activa la búsqueda web para consultar más información."},
+            "fr": {"no":"Aucune donnée dans la Banque mondiale","year":"année","population":"Population","gdp":"PIB","growth":"Croissance du PIB","gdp_pc":"PIB par habitant","inflation":"Inflation IPC","unemployment":"Chômage","exports":"Exportations de biens et services","imports":"Importations de biens et services","debt":"Dette publique","fdi":"Investissements étrangers nets","agriculture":"Agriculture / PIB","industry":"Industrie / PIB","services":"Services / PIB","military":"Dépenses militaires","military_usd":"Dépenses militaires en USD","personnel":"Personnel militaire","area":"Superficie","capital":"Capitale","region":"Région","ratio":"Personnel pour 1 000 habitants","economy":"ÉCONOMIE","source":"Source : Banque mondiale. Chaque indicateur possède sa propre année d’observation.","missing":"Les observations manquantes sont indiquées comme données absentes.","help":"Military and Economy Informations présente des données publiques sur la population, le PIB, l’économie, les dépenses militaires et le personnel. Activez la recherche web pour aller plus loin."},
+            "zh": {"no":"世界银行暂无数据","year":"年份","population":"人口","gdp":"国内生产总值","growth":"GDP增长","gdp_pc":"人均GDP","inflation":"CPI通胀","unemployment":"失业率","exports":"商品和服务出口","imports":"商品和服务进口","debt":"公共债务","fdi":"净外国投资","agriculture":"农业占GDP比重","industry":"工业占GDP比重","services":"服务业占GDP比重","military":"军事支出","military_usd":"军事支出（美元）","personnel":"军事人员","area":"国土面积","capital":"首都","region":"地区","ratio":"每千名居民对应人员","economy":"经济","source":"来源：世界银行。每项指标均有自己的观测年份。","missing":"缺失的观测值标记为暂无数据。","help":"Military and Economy Informations可显示人口、GDP、经济、军事支出和人员的公开数据。启用网络搜索可查询数据库以外的信息。"},
+            "pt": {"no":"Sem dados no Banco Mundial","year":"ano","population":"População","gdp":"PIB","growth":"Crescimento do PIB","gdp_pc":"PIB per capita","inflation":"Inflação IPC","unemployment":"Desemprego","exports":"Exportações de bens e serviços","imports":"Importações de bens e serviços","debt":"Dívida pública","fdi":"Investimento estrangeiro líquido","agriculture":"Agricultura / PIB","industry":"Indústria / PIB","services":"Serviços / PIB","military":"Gastos militares","military_usd":"Gastos militares em USD","personnel":"Pessoal militar","area":"Área territorial","capital":"Capital","region":"Região","ratio":"Pessoal por 1.000 habitantes","economy":"ECONOMIA","source":"Fonte: Banco Mundial. Cada indicador tem seu próprio ano de observação.","missing":"Observações ausentes são marcadas como sem dados.","help":"Military and Economy Informations apresenta dados públicos sobre população, PIB, economia, gastos militares e pessoal. Ative a pesquisa na web para consultar outras informações."},
+            "ru": {"no":"Нет данных Всемирного банка","year":"год","population":"Население","gdp":"ВВП","growth":"Рост ВВП","gdp_pc":"ВВП на душу населения","inflation":"Инфляция ИПЦ","unemployment":"Безработица","exports":"Экспорт товаров и услуг","imports":"Импорт товаров и услуг","debt":"Государственный долг","fdi":"Чистые иностранные инвестиции","agriculture":"Сельское хозяйство / ВВП","industry":"Промышленность / ВВП","services":"Услуги / ВВП","military":"Военные расходы","military_usd":"Военные расходы в USD","personnel":"Военный персонал","area":"Площадь","capital":"Столица","region":"Регион","ratio":"Персонал на 1000 жителей","economy":"ЭКОНОМИКА","source":"Источник: Всемирный банк. Для каждого показателя указан свой год наблюдения.","missing":"Отсутствующие наблюдения отмечены как нет данных.","help":"Military and Economy Informations показывает открытые данные о населении, ВВП, экономике, военных расходах и персонале. Включите веб-поиск для дополнительной информации."},
+            "ja": {"no":"世界銀行のデータなし","year":"年","population":"人口","gdp":"GDP","growth":"GDP成長率","gdp_pc":"一人当たりGDP","inflation":"CPIインフレ率","unemployment":"失業率","exports":"財・サービスの輸出","imports":"財・サービスの輸入","debt":"公的債務","fdi":"純対外投資","agriculture":"農業 / GDP","industry":"産業 / GDP","services":"サービス / GDP","military":"軍事支出","military_usd":"軍事支出（USD）","personnel":"軍人","area":"面積","capital":"首都","region":"地域","ratio":"住民1,000人あたりの人員","economy":"経済","source":"出典：世界銀行。各指標には個別の観測年があります。","missing":"欠損している観測値はデータなしと表示されます。","help":"Military and Economy Informationsは人口、GDP、経済、軍事支出、人員の公開データを表示します。追加情報にはウェブ検索を有効にしてください。"},
+            "it": {"no":"Nessun dato nella Banca Mondiale","year":"anno","population":"Popolazione","gdp":"PIL","growth":"Crescita del PIL","gdp_pc":"PIL pro capite","inflation":"Inflazione IPC","unemployment":"Disoccupazione","exports":"Esportazioni di beni e servizi","imports":"Importazioni di beni e servizi","debt":"Debito pubblico","fdi":"Investimenti esteri netti","agriculture":"Agricoltura / PIL","industry":"Industria / PIL","services":"Servizi / PIL","military":"Spesa militare","military_usd":"Spesa militare in USD","personnel":"Personale militare","area":"Superficie","capital":"Capitale","region":"Regione","ratio":"Personale per 1.000 abitanti","economy":"ECONOMIA","source":"Fonte: Banca Mondiale. Ogni indicatore ha il proprio anno di osservazione.","missing":"Le osservazioni mancanti sono indicate come dati assenti.","help":"Military and Economy Informations mostra dati pubblici su popolazione, PIL, economia, spesa militare e personale. Attiva la ricerca web per ulteriori informazioni."},
+            "ar": {"no":"لا توجد بيانات في البنك الدولي","year":"السنة","population":"السكان","gdp":"الناتج المحلي الإجمالي","growth":"نمو الناتج المحلي","gdp_pc":"الناتج للفرد","inflation":"تضخم أسعار المستهلك","unemployment":"البطالة","exports":"صادرات السلع والخدمات","imports":"واردات السلع والخدمات","debt":"الدين العام","fdi":"صافي الاستثمار الأجنبي","agriculture":"الزراعة / الناتج المحلي","industry":"الصناعة / الناتج المحلي","services":"الخدمات / الناتج المحلي","military":"الإنفاق العسكري","military_usd":"الإنفاق العسكري بالدولار","personnel":"الأفراد العسكريون","area":"المساحة","capital":"العاصمة","region":"المنطقة","ratio":"الأفراد لكل ١٠٠٠ نسمة","economy":"الاقتصاد","source":"المصدر: البنك الدولي. لكل مؤشر سنة رصد خاصة به.","missing":"تُعرض البيانات غير المتاحة على أنها غير متوفرة.","help":"يعرض Military and Economy Informations بيانات عامة عن السكان والناتج المحلي والاقتصاد والإنفاق العسكري والأفراد. فعّل البحث على الويب للحصول على معلومات إضافية."}
         }
         L = labels[language]
         def show(item, suffix=""):
@@ -2751,12 +2743,12 @@ class MilitaryAIHandler(BaseHTTPRequestHandler):
         json_response(self, {"answer": answer})
 
     def log_message(self, log_format, *args):
-        print("[M&E-AI]", log_format % args)
+        print("[Military and Economy Informations]", log_format % args)
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8000"))
-    print(f"M&E-AI — Military & Economy AI uruchomione na porcie {port}")
+    print(f"Military and Economy Informations uruchomione na porcie {port}")
     server = ThreadingHTTPServer(("0.0.0.0", port), MilitaryAIHandler)
     try:
         server.serve_forever()
