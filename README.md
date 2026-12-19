@@ -73,3 +73,12 @@ Profil państwa i porównanie państw pokazują publiczny wskaźnik personelu w 
 - Wspólny, ograniczony zestaw wątków zmniejsza liczbę równoległych połączeń podczas porównywania dwóch państw.
 - Profil i porównanie pokazują liczbę dostępnych wskaźników; dodano przyciski ręcznego odświeżenia danych.
 - Brak obserwacji w publicznym źródle nadal jest oznaczany jako „Brak danych” — aplikacja nie dopisuje fikcyjnych wartości.
+
+
+## Aktualizacja interfejsu i giełdy
+
+- Porównanie państw wyświetla wszystkie wspólne wskaźniki w jednej obramowanej tabeli: nazwa zmiennej po lewej, wartości obu państw obok siebie. Stolica pozostaje pod nazwą państwa i nie jest punktowana.
+- Na telefonach pojawia się przewijane menu zakładek zamiast ukrytej nawigacji bocznej.
+- Wyszukiwarka giełdowa najpierw pokazuje szybkie wyniki Yahoo Finance, a duże katalogi tickerów ładuje w tle. Działa też bezpośrednie otwieranie wpisanego symbolu, jeśli katalog nie zwróci nazwy.
+- Dodano panel waluty wykresu. Można wybrać popularny kod lub wpisać własny trzyliterowy kod; przeliczenie wykorzystuje najnowszy dostępny kurs referencyjny Frankfurter/ECB, więc jest orientacyjne, a nie historycznie dopasowane do każdego dnia wykresu.
+- Brakujące serie profilu państwa są uzupełniane równolegle z otwartych źródeł OWID, a częściowe odpowiedzi są odświeżane częściej. Nieznalezione dane nie są zastępowane wymyślonymi wartościami.

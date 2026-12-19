@@ -91,6 +91,17 @@ COUNTRY_DATA_CACHE = {}
 INDICATOR_VALUE_CACHE = {}
 INDICATOR_FETCH_ERRORS = {}
 DATA_POOL = ThreadPoolExecutor(max_workers=12)
+# Cache'e katalogów giełdowych i notowań — brakujące wartości były wcześniej
+# inicjalizowane dopiero po pierwszym odwołaniu, co mogło zatrzymać wyszukiwarkę.
+GLOBAL_TICKERS_CACHE = None
+GLOBAL_TICKERS_CACHE_AT = 0
+EXCHANGE_TICKERS_CACHE = None
+EXCHANGE_TICKERS_CACHE_AT = 0
+SEC_TICKERS_CACHE = None
+SEC_TICKERS_CACHE_AT = 0
+STOCK_SEARCH_CACHE = {}
+STOCK_CHART_CACHE = {}
+STOCK_CATALOG_LOADING = False
 
 
 def fetch_json(url, timeout=12):
@@ -280,7 +291,7 @@ def country_data(code):
         cached_age = time.time() - cached[0]
         # Pełne odpowiedzi można trzymać dłużej; odpowiedzi z błędami sieci
         # są odświeżane szybciej, aby brakujące pola same się uzupełniły.
-        cache_ttl = 600 if cached[1].get("data_quality", {}).get("fetch_errors") else 21600
+        cache_ttl = 600 if cached[1].get("data_quality", {}).get("fetch_errors") else (1800 if cached[1].get("data_quality", {}).get("partial") else 21600)
         if cached_age < cache_ttl:
             return cached[1]
 
@@ -295,57 +306,43 @@ def country_data(code):
     pairs = list(DATA_POOL.map(lambda pair: (pair[0], latest_value(code, pair[1])), INDICATORS.items()))
     raw = dict(pairs)
 
-    # Populacja: gdy World Bank nie zwróci obserwacji, użyj niezależnego
-    # zbioru Our World in Data opartego m.in. na ONZ World Population Prospects.
-    # Dzięki temu pole populacji nie pozostaje puste tylko dlatego, że
-    # pojedynczy wskaźnik World Bank jest chwilowo niedostępny.
-    if not raw.get("population") and country.get("iso3"):
-        try:
-            population_fallback = owid_latest("population", country["iso3"], ("population",))
-            if population_fallback:
-                population_fallback["source"] = "Our World in Data / ONZ"
-                raw["population"] = population_fallback
-        except Exception:
-            pass
-
-    # Wydatki: World Bank/SIPRI, a gdy API WB nie odpowie — otwarty eksport OWID/SIPRI.
+    # Brakujące serie uzupełniamy równolegle z OWID. Wcześniej kolejne
+    # pobrania CSV odbywały się jedno po drugim, co wydłużało profil państwa.
     spending_source = "World Bank / SIPRI"
-    if not raw.get("military_expenditure") and country.get("iso3"):
-        try:
-            fallback = owid_latest("military-spending-sipri", country["iso3"], ("military expenditure", "current us"))
-            if fallback:
-                raw["military_expenditure"] = fallback
-                spending_source = "Our World in Data / SIPRI"
-        except Exception:
-            pass
-
-    # Udział wydatków w PKB: niezależna seria SIPRI/OWID jako awaryjne źródło.
     defense_share_source = "World Bank / SIPRI"
-    if not raw.get("defense_share") and country.get("iso3"):
-        try:
-            fallback = owid_latest("military-spending-as-a-share-of-gdp-sipri", country["iso3"], ("gdp",))
-            if fallback:
-                raw["defense_share"] = fallback
-                defense_share_source = "Our World in Data / SIPRI"
-        except Exception:
-            pass
-
-    # Porównujemy dwie jawnie opisane serie personelu. Wybieramy nowszy rok,
-    # ale w odpowiedzi zapisujemy, z którego zbioru pochodzi liczba.
     personnel_source = "World Bank / IISS"
-    if country.get("iso3"):
-        # Najpierw nowsza seria Correlates of War, a następnie alternatywny
-        # eksport tej samej serii IISS dostępny przez OWID.
-        for personnel_slug, source_name in (("military-personnel", "Our World in Data / Correlates of War"),
-                                             ("armed-forces-personnel", "Our World in Data / IISS")):
-            try:
-                fallback = owid_latest(personnel_slug, country["iso3"], ("personnel",))
-                current = raw.get("personnel")
-                if fallback and (not current or int(fallback["year"]) > int(current["year"])):
-                    raw["personnel"] = fallback
-                    personnel_source = source_name
-            except Exception:
-                continue
+    fallback_jobs = {}
+    iso3 = country.get("iso3")
+    if iso3:
+        if not raw.get("population"):
+            fallback_jobs["population"] = DATA_POOL.submit(owid_latest, "population", iso3, ("population",))
+        if not raw.get("military_expenditure"):
+            fallback_jobs["military_expenditure"] = DATA_POOL.submit(owid_latest, "military-spending-sipri", iso3, ("military expenditure", "current us"))
+        if not raw.get("defense_share"):
+            fallback_jobs["defense_share"] = DATA_POOL.submit(owid_latest, "military-spending-as-a-share-of-gdp-sipri", iso3, ("gdp",))
+        fallback_jobs["personnel_cow"] = DATA_POOL.submit(owid_latest, "military-personnel", iso3, ("personnel",))
+        fallback_jobs["personnel_iiss"] = DATA_POOL.submit(owid_latest, "armed-forces-personnel", iso3, ("personnel",))
+    fallbacks = {}
+    for key, future in fallback_jobs.items():
+        try:
+            fallbacks[key] = future.result(timeout=30)
+        except Exception:
+            fallbacks[key] = None
+    if not raw.get("population") and fallbacks.get("population"):
+        raw["population"] = {**fallbacks["population"], "source": "Our World in Data / ONZ"}
+    if not raw.get("military_expenditure") and fallbacks.get("military_expenditure"):
+        raw["military_expenditure"] = fallbacks["military_expenditure"]
+        spending_source = "Our World in Data / SIPRI"
+    if not raw.get("defense_share") and fallbacks.get("defense_share"):
+        raw["defense_share"] = fallbacks["defense_share"]
+        defense_share_source = "Our World in Data / SIPRI"
+    for fallback_key, source_name in (("personnel_cow", "Our World in Data / Correlates of War"),
+                                      ("personnel_iiss", "Our World in Data / IISS")):
+        fallback = fallbacks.get(fallback_key)
+        current = raw.get("personnel")
+        if fallback and (not current or int(fallback["year"]) > int(current["year"])):
+            raw["personnel"] = fallback
+            personnel_source = source_name
 
     population = raw["population"]["value"] if raw.get("population") else None
     personnel = raw["personnel"]["value"] if raw.get("personnel") else None
@@ -713,13 +710,26 @@ def stock_search(query):
     except Exception:
         pass
 
-    # Nie ograniczamy wyszukiwania do 15 wyników Yahoo: uzupełniamy je katalogami giełd.
-    # Globalny katalog uzupełnia wyszukiwanie dla giełd spoza USA.
-    for loader in (get_global_tickers, get_exchange_tickers, get_sec_tickers):
-        try:
-            records.extend(loader())
-        except Exception:
-            continue
+    # Katalogi są ciężkie i przy pierwszym wyszukiwaniu nie mogą blokować pola.
+    # Ładujemy je w tle; bieżące zapytanie korzysta z Yahoo i z katalogów już
+    # dostępnych w pamięci, kolejne zapytania mają coraz szersze pokrycie.
+    global STOCK_CATALOG_LOADING
+    if not STOCK_CATALOG_LOADING:
+        STOCK_CATALOG_LOADING = True
+        def warm_catalogs():
+            global STOCK_CATALOG_LOADING
+            try:
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    jobs=[pool.submit(loader) for loader in (get_global_tickers,get_exchange_tickers,get_sec_tickers)]
+                    for job in jobs:
+                        try: job.result()
+                        except Exception: pass
+            finally:
+                STOCK_CATALOG_LOADING = False
+        DATA_POOL.submit(warm_catalogs)
+    for cached_catalog in (GLOBAL_TICKERS_CACHE, EXCHANGE_TICKERS_CACHE, SEC_TICKERS_CACHE):
+        if cached_catalog:
+            records.extend(cached_catalog)
 
     unique = {}
     for record in records:
@@ -735,7 +745,8 @@ def stock_search(query):
     name_contains = [r for r in all_records if qnorm in r["name"].casefold() and r not in exact and r not in ticker_prefix and r not in name_prefix]
     ticker_contains = [r for r in all_records if qnorm in r["symbol"].casefold() and r not in exact and r not in ticker_prefix and r not in name_prefix and r not in name_contains]
     results = (exact + ticker_prefix + name_prefix + name_contains + ticker_contains)[:40]
-    STOCK_SEARCH_CACHE[key] = (time.time(), results)
+    if GLOBAL_TICKERS_CACHE is not None and EXCHANGE_TICKERS_CACHE is not None and SEC_TICKERS_CACHE is not None:
+        STOCK_SEARCH_CACHE[key] = (time.time(), results)
     return results
 
 
@@ -1258,7 +1269,7 @@ PAGE = r'''<!DOCTYPE html>
 .shell{min-height:100vh;display:grid;grid-template-columns:235px 1fr}.sidebar{border-right:1px solid var(--line);padding:28px 19px;background:#0b1218;display:flex;flex-direction:column}
 .brand{font-size:17px;letter-spacing:1px}.brand b{color:var(--mint)}.brand small{display:block;color:var(--muted);font:9px 'DM Mono';margin-top:5px}
 .side-label,.eyebrow{font:10px 'DM Mono';letter-spacing:1.5px;color:var(--mint)}.side-label{margin:55px 0 15px 9px;color:#627480}
-.nav{display:block;padding:13px 12px;color:#9eacb6;text-decoration:none;border-radius:7px;margin:3px 0;font-size:13px}.nav:hover,.nav.active{background:#14252a;color:var(--mint)}
+.nav{display:block;padding:13px 12px;color:#9eacb6;text-decoration:none;border-radius:7px;margin:3px 0;font-size:13px}.nav:hover,.nav.active{background:#14252a;color:var(--mint)}.mobile-nav{display:none}
 .note{margin-top:auto;border:1px solid var(--line);padding:14px;border-radius:8px;font:10px 'DM Mono';color:var(--mint)}.note small{display:block;color:var(--muted);margin-top:8px}
 main{padding:30px 4%;max-width:1600px;width:100%;margin:auto}.topbar,.section-head,.selector,.assistant-title,footer{display:flex;align-items:center;justify-content:space-between}
 h1{font-size:22px;margin:7px 0}.status,.live{font:9px 'DM Mono';letter-spacing:1px;color:var(--mint)}
@@ -1278,15 +1289,15 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 .auth-cover{position:fixed;inset:0;z-index:1000;background:rgba(3,8,12,.96);display:flex;align-items:center;justify-content:center;padding:18px}
 .auth-card{width:min(440px,100%);background:#101922;border:1px solid #35504f;border-radius:14px;padding:26px;box-shadow:0 20px 70px #0009}
 .auth-card h2{margin:8px 0 6px}.auth-card p{color:#91a2ac;font-size:12px;line-height:1.6}.auth-card input{width:100%;margin:7px 0}.auth-actions{display:flex;gap:8px;margin:12px 0}.auth-actions button{flex:1}.auth-error{color:#ff9b9b;font-size:11px;min-height:18px}.auth-hidden{display:none!important}
-.market-layout{display:grid;grid-template-columns:1fr;gap:14px}.market-search{display:flex;gap:8px;margin:16px 0;position:relative}.market-search input{flex:1;min-width:0}.suggestions{position:absolute;top:44px;left:0;right:0;background:#0b141a;border:1px solid #35504f;border-radius:8px;z-index:10;max-height:250px;overflow:auto}.suggestion{padding:10px 12px;border-bottom:1px solid #22313c;cursor:pointer;font-size:12px}.suggestion:hover{background:#19302e}.suggestion small{display:block;color:#81919c;margin-top:3px}.stock-detail{display:none;padding:18px;margin-top:14px}.stock-meta{display:flex;gap:16px;flex-wrap:wrap;color:#91a2ac;font-size:11px;margin:10px 0}.chart-wrap{height:320px;position:relative;margin-top:16px}.chart-wrap canvas{width:100%;height:100%;display:block}.chart-tooltip{position:absolute;z-index:4;pointer-events:none;background:#071018;border:1px solid #69e0bd;border-radius:7px;padding:8px 10px;color:#eaf1f5;font:11px 'DM Mono';line-height:1.55;white-space:nowrap;box-shadow:0 6px 24px #0008}.search-results{display:grid;gap:10px;margin-top:15px}.web-result{padding:13px;border:1px solid var(--line);border-radius:8px;background:#0c151c}.web-result a{color:var(--mint);font-size:13px;font-weight:700}.web-result p{font-size:11px;line-height:1.6;color:#9aabb5;margin:7px 0}.history-list{display:grid;gap:8px;margin-top:12px}.history-row{display:flex;justify-content:space-between;gap:12px;padding:10px;border-bottom:1px solid var(--line);font-size:11px}.history-row small{color:#81919c}.market-disclaimer{font-size:10px;color:#91a2ac;line-height:1.6;margin-top:12px}
+.market-layout{display:grid;grid-template-columns:1fr;gap:14px}.market-workspace{display:grid;grid-template-columns:205px minmax(0,1fr);gap:14px;align-items:start}.market-currency-panel{padding:13px;position:sticky;top:14px}.market-currency-panel b{display:block;color:var(--mint);font:10px 'DM Mono';margin-bottom:10px}.market-currency-panel label{display:block;color:#a8b7c0;font-size:10px;margin:9px 0 5px}.market-currency-panel select,.market-currency-panel input{width:100%;min-width:0}.market-currency-panel button{width:100%;margin-top:8px}.market-main{min-width:0}.market-search{display:flex;gap:8px;margin:16px 0;position:relative}.market-search input{flex:1;min-width:0}.suggestions{position:absolute;top:44px;left:0;right:0;background:#0b141a;border:1px solid #35504f;border-radius:8px;z-index:10;max-height:250px;overflow:auto}.suggestion{padding:10px 12px;border-bottom:1px solid #22313c;cursor:pointer;font-size:12px}.suggestion:hover{background:#19302e}.suggestion small{display:block;color:#81919c;margin-top:3px}.stock-detail{display:none;padding:18px;margin-top:14px}.stock-meta{display:flex;gap:16px;flex-wrap:wrap;color:#91a2ac;font-size:11px;margin:10px 0}.chart-wrap{height:320px;position:relative;margin-top:16px}.chart-wrap canvas{width:100%;height:100%;display:block}.chart-tooltip{position:absolute;z-index:4;pointer-events:none;background:#071018;border:1px solid #69e0bd;border-radius:7px;padding:8px 10px;color:#eaf1f5;font:11px 'DM Mono';line-height:1.55;white-space:nowrap;box-shadow:0 6px 24px #0008}.search-results{display:grid;gap:10px;margin-top:15px}.web-result{padding:13px;border:1px solid var(--line);border-radius:8px;background:#0c151c}.web-result a{color:var(--mint);font-size:13px;font-weight:700}.web-result p{font-size:11px;line-height:1.6;color:#9aabb5;margin:7px 0}.history-list{display:grid;gap:8px;margin-top:12px}.history-row{display:flex;justify-content:space-between;gap:12px;padding:10px;border-bottom:1px solid var(--line);font-size:11px}.history-row small{color:#81919c}.market-disclaimer{font-size:10px;color:#91a2ac;line-height:1.6;margin-top:12px}
 
-@media(max-width:900px){.shell{grid-template-columns:1fr}.sidebar{display:none}.stats{grid-template-columns:repeat(2,1fr)}.economy-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.lower{grid-template-columns:1fr}}
+@media(max-width:900px){.shell{grid-template-columns:1fr}.sidebar{display:none}.mobile-nav{display:flex;position:sticky;top:0;z-index:80;gap:5px;overflow-x:auto;white-space:nowrap;padding:7px 2px 9px;margin:0 0 12px;background:#0b141a;border-bottom:1px solid var(--line);scrollbar-width:thin}.mobile-nav .nav{display:block;flex:0 0 auto;margin:0;padding:10px 12px;font-size:11px;border:1px solid #253a40}.stats{grid-template-columns:repeat(2,1fr)}.economy-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.lower{grid-template-columns:1fr}}
 @media(max-width:600px){main{padding:20px 4%}.hero{padding:22px}.hero h2{font-size:27px}.hero-mark{font-size:28px}.selector{align-items:flex-start;flex-direction:column;gap:12px}.selector select{width:100%}.country-controls,.country-autocomplete{width:100%}.country-controls select{width:100%}.grid,.economy-grid{grid-template-columns:1fr}footer{flex-wrap:wrap;gap:8px}footer span{margin:0}}
 
 .profile-tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px}.profile-tools img{width:48px;height:48px;border-radius:50%;object-fit:cover;border:1px solid var(--mint)}
 .currency-controls{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 0}.currency-controls>*{min-width:0}.market-panels{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px}.mover-list{padding:12px;border:1px solid var(--line);border-radius:8px}.mover-row{display:flex;justify-content:space-between;gap:8px;padding:7px 0;border-bottom:1px solid var(--line);font-size:11px}
 #currency-detail{display:none;margin-top:14px}.settings-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px}
-@media(max-width:700px){.market-panels,.currency-controls{grid-template-columns:1fr}.topbar{gap:12px}.top-actions{flex-wrap:wrap}}
+@media(max-width:900px){.market-workspace{grid-template-columns:1fr}.market-currency-panel{position:static;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;align-items:end}.market-currency-panel>b,.market-currency-panel .market-disclaimer{grid-column:1/-1}.market-currency-panel label{margin:2px 0}.market-currency-panel button{margin:0}}@media(max-width:700px){.market-panels,.currency-controls{grid-template-columns:1fr}.topbar{gap:12px}.top-actions{flex-wrap:wrap}}
 .counter-grid{display:grid;grid-template-columns:1fr 1.4fr;gap:18px;margin-top:14px}.counter-grid input,.counter-grid select,.counter-grid textarea{width:100%;margin-top:7px}.counter-grid label{font-size:11px;color:#a8b7c0}.counter-result{margin-top:16px;padding:14px;border:1px solid var(--line);border-radius:8px;white-space:pre-wrap;line-height:1.6}.counter-price{font-size:24px;color:var(--mint);font-weight:800}@media(max-width:700px){.counter-grid{grid-template-columns:1fr}}
 
 /* Widoki aplikacji, okna modalne i AI Studio */
@@ -1298,14 +1309,15 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 @media(max-width:700px){.ai-grid{grid-template-columns:1fr}.modal-card{padding:15px}.topbar{align-items:flex-start}.top-actions{justify-content:flex-end}}
 @media(min-width:1500px){body[data-device="tv"]{font-size:18px}body[data-device="tv"] main{max-width:1800px}body[data-device="tv"] .chart-wrap{height:460px}}
 
-.compare-selectors{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:18px 0}.compare-selectors label{display:flex;flex-direction:column;gap:7px;color:#a8b7c0;font-size:11px}.compare-selectors select,.compare-selectors input{width:100%}.comparison-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:14px}.compare-country{padding:16px;min-width:0}.compare-country h4{font-size:18px;margin:0 0 4px}.compare-capital{color:#91a2ac;font-size:11px;margin-bottom:12px}.compare-group-title{color:var(--mint);font:10px 'DM Mono';letter-spacing:1.2px;margin:16px 0 8px;padding-bottom:7px;border-bottom:1px solid var(--line)}.compare-metric{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid #22313c}.compare-metric span{font-size:11px;color:#a9bac4}.compare-metric strong{display:block;font-size:12px;text-align:right;overflow-wrap:anywhere}.compare-metric small{display:block;color:#81919c;font-size:9px;text-align:right;margin-top:3px}.compare-badge{display:inline-block;margin-top:4px;padding:3px 6px;border-radius:4px;background:#1a3b32;color:#8ce4c5;font:9px 'DM Mono'}.compare-badge.neutral{background:#263640;color:#b9c8d0}.compare-badge.loss{background:#38252a;color:#f0a2a2}
-@media(max-width:700px){.compare-selectors,.comparison-columns{grid-template-columns:1fr}}
+.compare-selectors{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:18px 0}.compare-selectors label{display:flex;flex-direction:column;gap:7px;color:#a8b7c0;font-size:11px}.compare-selectors select,.compare-selectors input{width:100%}.comparison-columns{display:block;margin-top:14px;overflow-x:auto;border:1px solid #45605f;border-radius:9px;background:#0b141a}.compare-table{width:100%;border-collapse:collapse;min-width:520px}.compare-table th,.compare-table td{padding:11px 13px;border:1px solid #304347;text-align:left;vertical-align:middle}.compare-table thead th{background:#14252a;color:var(--mint);font:10px 'DM Mono';letter-spacing:.5px}.compare-table td:first-child{width:32%;color:#a9bac4;font-size:11px}.compare-table td:not(:first-child){font-size:12px;font-weight:700}.compare-table .compare-group-row td{background:#14232a;color:var(--mint);font:10px 'DM Mono';letter-spacing:1px;padding:8px 13px}.compare-table small{display:block;color:#81919c;font-size:9px;font-weight:400;margin-top:3px}.compare-table .compare-missing{color:#81919c;font-weight:400}.compare-country h4{font-size:18px;margin:0 0 4px}.compare-capital{color:#91a2ac;font-size:11px;margin-bottom:12px}.compare-group-title{color:var(--mint);font:10px 'DM Mono';letter-spacing:1.2px;margin:16px 0 8px;padding-bottom:7px;border-bottom:1px solid var(--line)}.compare-metric{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid #22313c}.compare-metric span{font-size:11px;color:#a9bac4}.compare-metric strong{display:block;font-size:12px;text-align:right;overflow-wrap:anywhere}.compare-metric small{display:block;color:#81919c;font-size:9px;text-align:right;margin-top:3px}.compare-badge{display:inline-block;margin-top:4px;padding:3px 6px;border-radius:4px;background:#1a3b32;color:#8ce4c5;font:9px 'DM Mono'}.compare-badge.neutral{background:#263640;color:#b9c8d0}.compare-badge.loss{background:#38252a;color:#f0a2a2}
+@media(max-width:700px){.compare-selectors{grid-template-columns:1fr}.comparison-columns{overflow-x:auto}.compare-table{min-width:480px}}
 </style></head><body>
 <div class="shell">
 <aside class="sidebar"><div class="brand">◈ <b>Military and Economy</b><small>INFORMATIONS</small></div>
 <div class="side-label">NAWIGACJA</div><a class="nav active" data-page="dashboard" href="#dashboard">▦ &nbsp; Panel główny</a><a class="nav" data-page="country" href="#country">◎ &nbsp; Profil państwa</a><a class="nav" data-page="comparison" href="#comparison">⇄ &nbsp; Porównanie państw</a><a class="nav" data-page="markets" href="#markets">▥ &nbsp; Giełdy</a><a class="nav" data-page="currency" href="#currency">¤ &nbsp; Waluty</a><a class="nav" data-page="history" href="#history">◷ &nbsp; Historia</a><a class="nav" data-page="settings" href="#settings">⚙ &nbsp; Ustawienia</a>
 <div class="note">● SYSTEM ONLINE<small>Dane publiczne • projekt edukacyjny</small></div></aside>
 <main id="top"><header class="topbar"><div class="top-title"><button type="button" class="gear-button" id="open-settings" title="Ustawienia profilu" aria-label="Ustawienia profilu">⚙</button><div><div class="eyebrow">MILITARY AND ECONOMY INFORMATIONS</div><div id="profile-label" class="muted">Nie zalogowano</div></div></div><div class="top-actions"><button type="button" id="logout-button">WYLOGUJ</button><div class="status">● INTERFEJS GOTOWY</div></div></header>
+<nav class="mobile-nav" aria-label="Nawigacja"><a class="nav active" data-page="dashboard" href="#dashboard">Panel</a><a class="nav" data-page="country" href="#country">Państwo</a><a class="nav" data-page="comparison" href="#comparison">Porównanie</a><a class="nav" data-page="markets" href="#markets">Giełda</a><a class="nav" data-page="currency" href="#currency">Waluty</a><a class="nav" data-page="history" href="#history">Historia</a><a class="nav" data-page="settings" href="#settings">Ustawienia</a></nav>
 <div class="page-view active" data-view="dashboard"><section class="hero"><div><div class="eyebrow">GLOBAL COUNTRY EXPLORER</div><h1 style="font-size:clamp(28px,4vw,48px);margin:10px 0 16px">Military &amp; Economy Intelligence</h1><h2>Analizuj państwa.<br><em>Odkrywaj dane.</em></h2><p>Publiczne dane o ludności, gospodarce, wydatkach wojskowych, personelu i ogólnych instytucjach obronnych.</p></div><div class="hero-mark">M&<span>◈</span>E-AI</div></section>
 </div>
 <div class="page-view" data-view="country"><section class="selector panel"><div><div class="eyebrow">OBSZAR ANALIZY</div><h3>Wybierz państwo</h3><span class="muted" id="country-count">Wczytywanie listy państw...</span></div><div class="country-controls"><select id="country"><option value="PL">Polska</option></select><div class="country-autocomplete"><input id="country-search" type="search" autocomplete="off" placeholder="Wpisz nazwę kraju…" aria-label="Wyszukaj kraj"><div id="country-suggestions" class="country-suggestions" hidden></div></div></div></section><section id="overview"><div class="section-head"><div><div class="eyebrow">PUBLIC DATA OVERVIEW</div><h3 id="country-title">Polska</h3><span class="muted" id="country-data-status">Wczytywanie danych…</span><button id="country-refresh" type="button" style="margin-top:7px">ODŚWIEŻ DANE</button></div><span class="live">● WORLD BANK</span></div>
@@ -1319,7 +1331,7 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 <article class="stat panel"><span class="stat-icon">♙</span><small>PERSONEL / 1000 MIESZKAŃCÓW</small><strong id="personnel-ratio">—</strong><span class="muted">Wskaźnik orientacyjny</span><span class="muted" id="personnel-ratio-note"></span></article>
 <article class="stat panel"><span class="stat-icon">⌖</span><small>STOLICA</small><strong id="capital">—</strong><span class="muted">Dane World Bank</span></article>
 <article class="stat panel"><span class="stat-icon">▦</span><small>POWIERZCHNIA (KM²)</small><strong id="land-area">—</strong><span class="muted" id="land-area-year">Ładowanie</span></article></div><p class="source-line">Dane obronne: <a href="https://www.sipri.org/databases/milex" target="_blank" rel="noopener">SIPRI — wydatki wojskowe</a> · <a href="https://ourworldindata.org/grapher/military-personnel" target="_blank" rel="noopener">Our World in Data — personel</a> · <a href="https://datahelpdesk.worldbank.org/knowledgebase/articles/889392" target="_blank" rel="noopener">World Bank API</a>. Brak danych nie jest zamieniany na zero.</p></section>
-</div><div class="page-view" data-view="country"><section class="panel" style="padding:20px;margin-top:24px"><div class="eyebrow">PROFIL PAŃSTWA</div><h3>Informacje ogólne</h3><div class="details" style="margin-top:14px"><div><small>REGION</small><b id="region">—</b></div><div><small>GRUPA DOCHODOWA</small><b id="income-level">—</b></div></div><p class="desc">Raport obejmuje ludność, gospodarkę, wydatki wojskowe, personel wojskowy, powierzchnię i podstawowe informacje o państwie. Wartości pochodzą z publicznych baz danych; rok obserwacji jest wyświetlany przy każdym wskaźniku. Seria IISS/World Bank kończy się na 2020 r.; aplikacja porównuje ją z odrębną serią Correlates of War, której dane sięgają 2022 r., i pokazuje nowszą obserwację, jeśli jest dostępna. Wskaźnik dotyczy personelu w czynnej służbie, a nie rezerw; zakres formacji uwzględnianych przez źródła jest różny, dlatego źródło i rok są wyświetlane przy liczbie. Wskaźnik personelu na 1000 mieszkańców jest liczony tylko wtedy, gdy oba pomiary pochodzą z tego samego roku.</p><p class="disclaimer">Dane mogą być niepełne lub opóźnione. Wydatki wojskowe i liczebność personelu są wskaźnikami ogólnymi, a nie opisem gotowości lub rozmieszczenia sił.</p></section>
+</div><div class="page-view" data-view="country"><section class="panel" style="padding:20px;margin-top:24px"><div class="eyebrow">PROFIL PAŃSTWA</div><h3>Informacje ogólne</h3><div class="details" style="margin-top:14px"><div><small>REGION</small><b id="region">—</b></div><div><small>GRUPA DOCHODOWA</small><b id="income-level">—</b></div></div><p class="desc">Raport obejmuje ludność, gospodarkę, wydatki wojskowe, personel wojskowy, powierzchnię i podstawowe informacje o państwie. Wartości pochodzą z publicznych baz danych; rok obserwacji jest wyświetlany przy każdym wskaźniku. Seria IISS/World Bank kończy się na 2020 r.; aplikacja porównuje ją z odrębną serią Correlates of War, której dane sięgają 2022 r., i pokazuje nowszą obserwację, jeśli jest dostępna. Wskaźnik dotyczy personelu w czynnej służbie, a nie rezerw; zakres formacji uwzględnianych przez źródła jest różny, dlatego źródło i rok są wyświetlane przy liczbie. Wskaźnik personelu na 1000 mieszkańców najpierw korzysta z danych ludności z tego samego roku; jeśli nie są dostępne, używa najnowszej wartości ludności i pokazuje lata obu pomiarów.</p><p class="disclaimer">Dane mogą być niepełne lub opóźnione. Wydatki wojskowe i liczebność personelu są wskaźnikami ogólnymi, a nie opisem gotowości lub rozmieszczenia sił.</p></section>
 <section class="panel" style="padding:20px;margin-top:24px"><div class="eyebrow">STRUKTURA OBRONNA — W UJĘCIU OGÓLNYM</div><h3>Główne obszary działalności</h3><div class="grid" style="margin-top:14px"><article class="item panel"><h4>Siły lądowe</h4><p class="desc">Odpowiadają ogólnie za zadania obronne na obszarze lądowym.</p></article><article class="item panel"><h4>Siły powietrzne</h4><p class="desc">Zajmują się ochroną przestrzeni powietrznej, transportem i wsparciem ratownictwa.</p></article><article class="item panel"><h4>Siły morskie</h4><p class="desc">W państwach nadmorskich wspierają bezpieczeństwo morskie i ochronę żeglugi.</p></article><article class="item panel"><h4>Wsparcie i logistyka</h4><p class="desc">Obejmują łączność, szkolenie, opiekę medyczną, transport i utrzymanie infrastruktury.</p></article></div></section><section class="panel" style="padding:22px;margin-top:24px" id="economy"><div class="eyebrow">ECONOMIC INTELLIGENCE / WORLD BANK</div><h3>Rozbudowany profil gospodarki</h3><p class="desc">Poniższe wartości są pobierane z publicznych szeregów danych Banku Światowego. Każda liczba ma własny rok obserwacji. Różne wskaźniki mogą pochodzić z różnych lat — nie należy traktować ich jako jednego pomiaru w tym samym czasie.</p><div class="economy-grid" id="economy-grid"><div class="economy-card panel"><small>STATUS DANYCH</small><strong>Wczytywanie…</strong><span class="muted">Łączenie z World Bank API</span></div></div><div class="source-line">Źródło: <a href="https://data.worldbank.org/" target="_blank" rel="noopener">World Bank Open Data</a> · <a href="https://datahelpdesk.worldbank.org/knowledgebase/articles/889392" target="_blank" rel="noopener">dokumentacja API</a>. Brak wartości oznacza brak dostępnej obserwacji, a nie zero.</div></section></div>
 <div class="page-view" data-view="comparison"><section class="panel comparison-panel" id="comparison" style="padding:22px;margin-top:24px">
 <div class="eyebrow">COUNTRY COMPARISON</div><h3>Porównanie państw</h3>
@@ -1334,11 +1346,12 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 <div class="page-view" data-view="markets"><section class="panel" id="markets" style="padding:22px;margin-top:24px">
 <div class="eyebrow">GLOBAL EQUITY MARKETS</div><h3>Giełdy i notowania spółek</h3>
 <p class="desc">Wyszukuj około 49 tys. spółek z ponad 80 giełd i około 97 krajów, a także dodatkowe wpisy z katalogów Nasdaq Trader i SEC. Wykresy pokazują dostępne historyczne notowania dzienne.</p>
-<div class="market-search"><input id="stock-query" autocomplete="off" placeholder="Wpisz nazwę firmy lub ticker, np. Apple / AAPL"><button id="stock-search-button" type="button">SZUKAJ</button><div id="stock-suggestions" class="suggestions" hidden></div></div>
+<div class="market-workspace"><aside class="market-currency-panel panel"><b>WALUTA WYKRESU</b><label for="stock-display-currency">Wyświetlaj ceny w</label><select id="stock-display-currency"><option value="AUTO">Waluta notowania</option><option value="PLN">PLN · złoty</option><option value="USD">USD · dolar</option><option value="EUR">EUR · euro</option><option value="GBP">GBP · funt</option><option value="CHF">CHF · frank</option><option value="JPY">JPY · jen</option><option value="CAD">CAD · dolar kanadyjski</option><option value="AUD">AUD · dolar australijski</option><option value="CNY">CNY · yuan</option></select><label for="stock-display-currency-manual">Lub wpisz kod ręcznie</label><input id="stock-display-currency-manual" maxlength="3" placeholder="np. SEK"><button id="stock-currency-apply" type="button">ZASTOSUJ WALUTĘ</button><div id="stock-currency-status" class="muted">Waluta notowania jest używana domyślnie.</div><p class="market-disclaimer">Przeliczenie jest orientacyjne według dostępnego kursu referencyjnego. Nie zmienia ceny rynkowej akcji.</p></aside><div class="market-main"><div class="market-search"><input id="stock-query" autocomplete="off" placeholder="Wpisz nazwę firmy lub ticker, np. Apple / AAPL"><button id="stock-search-button" type="button">SZUKAJ</button><div id="stock-suggestions" class="suggestions" hidden></div></div>
 <div id="stock-status" class="muted">Wyszukiwarka międzynarodowa + globalny katalog ok. 49 tys. spółek z ponad 80 giełd, katalogi Nasdaq, NYSE i SEC. Bez płatnego klucza API.</div>
 <div id="stock-detail" class="stock-detail panel"><div class="section-head"><div><div class="eyebrow">PROFIL SPÓŁKI</div><h3 id="stock-title">—</h3></div><span class="live" id="stock-symbol">—</span></div><div class="stock-meta" id="stock-meta"></div><div class="chart-wrap"><canvas id="stock-chart" aria-label="Wykres historycznych cen akcji"></canvas><div id="stock-tooltip" class="chart-tooltip" hidden></div></div><div id="stock-chart-note" class="market-disclaimer"></div></div>
 <div class="market-panels"><div class="mover-list"><b>Największe wzrosty na rynku</b><div id="stock-gainers" class="muted">Pobieranie…</div></div><div class="mover-list"><b>Największe spadki na rynku</b><div id="stock-losers" class="muted">Pobieranie…</div></div></div><p class="market-disclaimer">Ranking wzrostów i spadków bazuje na rzeczywistych dziennych zmianach kursów (kurs względem poprzedniego zamknięcia), niezależnie od wyszukiwań użytkowników. Dostępny bezpłatny ranking obejmuje rynek USA i może być opóźniony. Ostatnia aktualizacja: <span id="stock-movers-updated">—</span>.</p>
 <p class="market-disclaimer">Wyszukiwarka łączy Yahoo Finance, globalny katalog referencyjny tickerów (około 49 tys. spółek), katalog Nasdaq Trader oraz katalog emitentów SEC. Globalny katalog służy do odnajdywania nazw i symboli — nie dostarcza cen. Wykres pojawi się tylko wtedy, gdy dostawca notowań udostępnia historię dla danego symbolu. Dane rynkowe mogą być opóźnione i nie są gwarantowane jako czasu rzeczywistego.</p>
+</div></div>
 </section></div>
 <div class="page-view" data-view="currency"><section class="panel" id="currency" style="padding:22px;margin-top:24px"><div class="eyebrow">FOREIGN EXCHANGE</div><h3>Kursy walut</h3><p class="desc">Wybierz walutę bazową i docelową lub wpisz kod waluty albo nazwę kraju. Dane referencyjne Europejskiego Banku Centralnego przez Frankfurter API, nie notowania transakcyjne na żywo.</p><div class="currency-controls"><select id="currency-base"></select><input id="currency-base-search" list="currency-options-base" placeholder="Wpisz walutę lub kraj bazowy"><datalist id="currency-options-base"></datalist><select id="currency-quote"></select><input id="currency-quote-search" list="currency-options-quote" placeholder="Wpisz walutę lub kraj docelowy"><datalist id="currency-options-quote"></datalist></div><button id="currency-load" type="button">POKAŻ KURS I WYKRES</button><div id="currency-value" class="stock-meta"></div><div id="currency-detail"><div class="chart-wrap"><canvas id="currency-chart"></canvas></div></div><div class="market-panels"><div class="mover-list"><b>Waluty najmocniejsze względem EUR (ostatni okres)</b><div id="fx-gainers" class="muted">Pobieranie…</div></div><div class="mover-list"><b>Waluty najsłabsze względem EUR (ostatni okres)</b><div id="fx-losers" class="muted">Pobieranie…</div></div></div><p class="market-disclaimer">Zmiany historyczne nie stanowią prognozy ani rekomendacji inwestycyjnej.</p></section></div>
 <div class="page-view" data-view="counter"><section class="panel" id="counter" style="padding:22px;margin-top:24px">
@@ -1672,24 +1685,17 @@ function compareStatus(which,winner,direction){
  }
  return winner==='a' ? tr('Przewaga') : '';
 }
-function renderComparisonCard(root,data,which,other){
- const card=document.createElement('article');card.className='compare-country panel';
- const title=document.createElement('h4');const countryEntry=countryRows.find(x=>x.code===data.code);title.textContent=countryEntry?countryLabel(countryEntry):data.name;card.appendChild(title);
- const cap=document.createElement('div');cap.className='compare-capital';cap.textContent=tr('Stolica:')+' '+(data.capital||tr('Brak danych'));card.appendChild(cap);
- const context=document.createElement('div');context.className='muted';context.textContent=[data.region?tr(data.region):'',data.income_level?tr(data.income_level):''].filter(Boolean).join(' · ');card.appendChild(context);
- let lastGroup='';
+function renderComparisonTable(root,dataA,dataB){
+ const table=document.createElement('table');table.className='compare-table';
+ const thead=document.createElement('thead'),head=document.createElement('tr');
+ const metricHead=document.createElement('th');metricHead.textContent=tr('Wskaźnik');head.appendChild(metricHead);
+ [dataA,dataB].forEach(data=>{const th=document.createElement('th');const countryEntry=countryRows.find(x=>x.code===data.code);th.textContent=countryEntry?countryLabel(countryEntry):data.name;const cap=document.createElement('small');cap.textContent=tr('Stolica:')+' '+(data.capital||tr('Brak danych'));th.appendChild(cap);head.appendChild(th);});
+ thead.appendChild(head);table.appendChild(thead);const body=document.createElement('tbody');let group='';
  compareMetricSpecs.forEach(spec=>{
-  const item=compareMetricValue(data,spec.key),otherItem=compareMetricValue(other,spec.key);
-  if(spec.group!==lastGroup){lastGroup=spec.group;const group=document.createElement('div');group.className='compare-group-title';group.textContent=tr(spec.group);card.appendChild(group);}
-  const row=document.createElement('div');row.className='compare-metric';
-  const label=document.createElement('span');label.textContent=tr(spec.label);row.appendChild(label);
-  const valueWrap=document.createElement('div');const val=document.createElement('strong');val.textContent=formatCompareValue(item,spec.type);valueWrap.appendChild(val);
-  if(item&&item.year){const year=document.createElement('small');year.textContent=tr('Rok obserwacji:')+' '+item.year;valueWrap.appendChild(year);}
-  const winner=compareWinner(item,otherItem,spec.direction),status=compareStatus(which,winner,spec.direction);
-  if(status){const badge=document.createElement('span');badge.className='compare-badge'+(status===tr('Remis')?' neutral':'');badge.textContent=status;valueWrap.appendChild(badge);}
-  row.appendChild(valueWrap);card.appendChild(row);
- });
- root.appendChild(card);
+  if(spec.group!==group){group=spec.group;const gr=document.createElement('tr');gr.className='compare-group-row';const cell=document.createElement('td');cell.colSpan=3;cell.textContent=tr(group);gr.appendChild(cell);body.appendChild(gr);}
+  const row=document.createElement('tr'),label=document.createElement('td');label.textContent=tr(spec.label);row.appendChild(label);
+  [dataA,dataB].forEach(data=>{const item=compareMetricValue(data,spec.key),cell=document.createElement('td');cell.textContent=formatCompareValue(item,spec.type);if(!item||item.value==null)cell.className='compare-missing';if(item&&item.year){const year=document.createElement('small');year.textContent=tr('Rok obserwacji:')+' '+item.year;cell.appendChild(year);}row.appendChild(cell);});body.appendChild(row);
+ });table.appendChild(body);root.replaceChildren(table);
 }
 let compareRequestToken=0;
 async function loadComparison(forceRefresh=false){
@@ -1698,7 +1704,7 @@ async function loadComparison(forceRefresh=false){
  try{
   const suffix=forceRefresh?'?refresh=1':'';const [ra,rb]=await Promise.all([fetch('/api/country/'+encodeURIComponent(a)+suffix),fetch('/api/country/'+encodeURIComponent(b)+suffix)]);
   const [da,db]=await Promise.all([ra.json(),rb.json()]);if(!ra.ok||!rb.ok)throw Error(da.error||db.error||'Nie udało się pobrać danych państw.');if(token!==compareRequestToken)return;
-  const root=$('comparison-columns');root.innerHTML='';renderComparisonCard(root,da,'a',db);renderComparisonCard(root,db,'b',da);
+  const root=$('comparison-columns');renderComparisonTable(root,da,db);
   const updated={pl:'Porównanie zaktualizowane.',en:'Comparison updated.',de:'Vergleich aktualisiert.',es:'Comparación actualizada.',zh:'比较已更新。',fr:'Comparaison mise à jour.',pt:'Comparação atualizada.',ru:'Сравнение обновлено.',ja:'比較を更新しました。',it:'Confronto aggiornato.',ar:'تم تحديث المقارنة.'};const qa=da.data_quality||{},qb=db.data_quality||{};const quality=currentLanguage==='en'?` Data availability: ${qa.available??'—'}/${qa.total??'—'} and ${qb.available??'—'}/${qb.total??'—'} indicators.`:` Dostępność: ${qa.available??'—'}/${qa.total??'—'} i ${qb.available??'—'}/${qb.total??'—'} wskaźników.`;$('comparison-status').textContent=updated[currentLanguage]+quality+' '+tr('Stolica jest pod nazwą każdego państwa i nie jest punktowana.');
  }catch(e){if(token===compareRequestToken)$('comparison-status').textContent=e.message;}
 }
@@ -1766,11 +1772,20 @@ const initialView=location.hash.replace('#','');if(['dashboard','country','compa
 loadCountries().then(loadCountry);
 
 // Giełda: sugestie z serwera, wykres cen dziennych.
-let stockTimer=null, activeStock=null;
-$('stock-query').addEventListener('input',()=>{clearTimeout(stockTimer);const q=$('stock-query').value.trim();if(q.length<2){$('stock-suggestions').hidden=true;return;}stockTimer=setTimeout(()=>searchStocks(q,false),550);});
+let stockTimer=null, activeStock=null, stockSearchToken=0, stockDisplayCurrency='AUTO';
+$('stock-query').addEventListener('input',()=>{stockSearchToken++;clearTimeout(stockTimer);const q=$('stock-query').value.trim();if(q.length<2){$('stock-suggestions').hidden=true;return;}stockTimer=setTimeout(()=>searchStocks(q,false),300);});
 $('stock-search-button').addEventListener('click',()=>searchStocks($('stock-query').value,true));
-async function searchStocks(q,openFirst){if(q.trim().length<2)return;$('stock-status').textContent='Wyszukiwanie spółek na wielu giełdach…';try{const r=await fetch('/api/stocks/search?q='+encodeURIComponent(q));const d=await r.json();if(!r.ok)throw Error(d.error||'Błąd wyszukiwania');const box=$('stock-suggestions');box.innerHTML='';(d.results||[]).forEach(item=>{const el=document.createElement('div');el.className='suggestion';const name=document.createElement('b');name.textContent=item.name+' ('+item.symbol+')';const meta=document.createElement('small');meta.textContent=[item.exchange,item.country].filter(Boolean).join(' · ');el.append(name,meta);el.addEventListener('click',()=>openStock(item));box.appendChild(el);});box.hidden=!(d.results||[]).length;$('stock-status').textContent=d.results?.length?'Znaleziono '+d.results.length+' wyników. Wybierz firmę.':'Nie znaleziono spółki w dostępnych publicznych katalogach.';if(openFirst&&d.results?.length)openStock(d.results[0]);}catch(e){$('stock-status').textContent=e.message;}}
-let activeStockPoints=[];
+async function searchStocks(q,openFirst){q=(q||'').trim();if(q.length<2)return;const token=++stockSearchToken;$('stock-status').textContent='Wyszukiwanie spółek…';try{const r=await fetch('/api/stocks/search?q='+encodeURIComponent(q));const d=await r.json();if(token!==stockSearchToken)return;if(!r.ok)throw Error(d.error||'Błąd wyszukiwania');const box=$('stock-suggestions');box.innerHTML='';(d.results||[]).forEach(item=>{const el=document.createElement('div');el.className='suggestion';const name=document.createElement('b');name.textContent=item.name+' ('+item.symbol+')';const meta=document.createElement('small');meta.textContent=[item.exchange,item.country].filter(Boolean).join(' · ');el.append(name,meta);el.addEventListener('click',()=>openStock(item));box.appendChild(el);});box.hidden=!(d.results||[]).length;$('stock-status').textContent=d.results?.length?'Znaleziono '+d.results.length+' wyników. Wybierz firmę.':'Brak dopasowania w katalogu nazw. Możesz otworzyć ticker bezpośrednio.';if(openFirst){if(d.results?.length)openStock(d.results[0]);else if(/^[A-Za-z0-9.^_-]{1,20}$/.test(q))openStock({symbol:q.toUpperCase(),name:q.toUpperCase(),exchange:'Ticker wpisany ręcznie',country:''});}}catch(e){if(token===stockSearchToken)$('stock-status').textContent=e.message;}}
+let activeStockPoints=[],activeStockDisplayPoints=[],stockOriginalCurrency='';
+async function applyStockCurrency(){
+ const typed=($('stock-display-currency-manual').value||'').trim().toUpperCase();const selected=typed||$('stock-display-currency').value;stockDisplayCurrency=selected||'AUTO';
+ if(!activeStockPoints.length){$('stock-currency-status').textContent='Wybór waluty zapisany. Otwórz spółkę, aby zobaczyć wykres.';return;}
+ const original=stockOriginalCurrency||activeStockPoints[activeStockPoints.length-1]?.currency||'';
+ if(stockDisplayCurrency==='AUTO'||stockDisplayCurrency===original){activeStockDisplayPoints=activeStockPoints;drawStockChart(activeStockDisplayPoints);$('stock-currency-status').textContent='Wyświetlana jest waluta notowania: '+(original||'nieznana')+'.';return;}
+ if(!/^[A-Z]{3}$/.test(stockDisplayCurrency)){ $('stock-currency-status').textContent='Wpisz prawidłowy trzyliterowy kod waluty.';return; }
+ try{const response=await fetch('/api/currency/history?base='+encodeURIComponent(original)+'&quote='+encodeURIComponent(stockDisplayCurrency));const data=await response.json();if(!response.ok)throw Error(data.error||'Brak kursu walutowego.');const rate=Number(data.rate);if(!Number.isFinite(rate))throw Error('Nie udało się odczytać kursu.');const converted=activeStockPoints.map(point=>({...point,close:Number(point.close)*rate,currency:stockDisplayCurrency}));activeStockDisplayPoints=converted;drawStockChart(activeStockDisplayPoints);$('stock-currency-status').textContent='Przeliczono '+original+' → '+stockDisplayCurrency+' po kursie '+rate.toPrecision(6)+' ('+(data.last_updated||'ostatni dostępny')+').';}catch(e){$('stock-currency-status').textContent='Nie udało się przeliczyć: '+e.message;activeStockDisplayPoints=activeStockPoints;drawStockChart(activeStockDisplayPoints);}
+}
+$('stock-currency-apply').addEventListener('click',applyStockCurrency);$('stock-display-currency').addEventListener('change',()=>{$('stock-display-currency-manual').value='';applyStockCurrency();});$('stock-display-currency-manual').addEventListener('keydown',e=>{if(e.key==='Enter')applyStockCurrency();});
 async function openStock(item){
  activeStock=item;
  $('stock-suggestions').hidden=true;
@@ -1779,18 +1794,18 @@ async function openStock(item){
  detail.classList.remove('modal-stock');
  // Keep the detail panel in the markets page, immediately below the company search.
  const marketsRoot=$('markets');
- if(detail.parentElement!==marketsRoot)marketsRoot.insertBefore(detail, marketsRoot.querySelector('.market-panels'));
+ const marketMain=marketsRoot.querySelector('.market-main');if(detail.parentElement!==marketMain)marketMain.insertBefore(detail, marketMain.querySelector('.market-panels'));
  $('stock-title').textContent=item.name;
  $('stock-symbol').textContent=item.symbol;
  $('stock-meta').textContent=[item.exchange,item.country].filter(Boolean).join(' · ')||'Szczegóły spółki';
  $('stock-chart-note').textContent='Pobieranie historii…';
- activeStockPoints=[];
+ activeStockPoints=[];activeStockDisplayPoints=[];
  drawStockChart([], true);
  try{
   const r=await fetch('/api/stocks/history?symbol='+encodeURIComponent(item.symbol));
   const d=await r.json();if(!r.ok)throw Error(d.error||'Brak historii');
-  activeStockPoints=d.history||[];
-  requestAnimationFrame(()=>drawStockChart(activeStockPoints));
+  activeStockPoints=d.history||[];activeStockDisplayPoints=activeStockPoints;stockOriginalCurrency=activeStockPoints[activeStockPoints.length-1]?.currency||'';
+  requestAnimationFrame(()=>drawStockChart(activeStockDisplayPoints));if(stockDisplayCurrency!=='AUTO')await applyStockCurrency();
   if(activeStockPoints.length){const last=activeStockPoints[activeStockPoints.length-1];$('stock-meta').textContent+=' · Cena zamknięcia '+last.close+' '+(last.currency||'')+' ('+last.date+')';}
   $('stock-chart-note').textContent=(d.note||'')+' Ostatni dostępny dzień: '+(d.last_updated||'brak danych')+'.';
  }catch(e){activeStockPoints=[];$('stock-chart-note').textContent=e.message;drawStockChart([]);}
@@ -1846,8 +1861,8 @@ stockCanvas.addEventListener('mousemove',event=>{
  ctx.strokeStyle='rgba(213,229,233,.55)';ctx.lineWidth=1;ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(px,g.plot.top);ctx.lineTo(px,g.plot.bottom);ctx.moveTo(g.plot.left,py);ctx.lineTo(g.plot.right,py);ctx.stroke();ctx.setLineDash([]);ctx.beginPath();ctx.arc(px,py,4,0,Math.PI*2);ctx.fillStyle='#eaf1f5';ctx.fill();ctx.restore();
 });
 stockCanvas.addEventListener('mouseleave',()=>{$('stock-tooltip').hidden=true;});
-window.addEventListener('resize',()=>{if(activeStockPoints.length)drawStockChart(activeStockPoints);});
-if('ResizeObserver' in window){const stockChartObserver=new ResizeObserver(()=>{if(activeStockPoints.length&&$('stock-detail').style.display!=='none')drawStockChart(activeStockPoints);});stockChartObserver.observe($('stock-chart').parentElement);}
+window.addEventListener('resize',()=>{if(activeStockDisplayPoints.length)drawStockChart(activeStockDisplayPoints);});
+if('ResizeObserver' in window){const stockChartObserver=new ResizeObserver(()=>{if(activeStockDisplayPoints.length&&$('stock-detail').style.display!=='none')drawStockChart(activeStockDisplayPoints);});stockChartObserver.observe($('stock-chart').parentElement);}
 
 
 // AI Studio: symulacje zapisane w SQLite i historia z możliwością ponownego otwarcia.
@@ -1952,7 +1967,7 @@ def currency_catalog():
 def fx_history(base, quote, days=30):
     import datetime
     base,quote=base.upper(),quote.upper()
-    if base not in CURRENCIES or quote not in CURRENCIES: raise ValueError("Nieobsługiwany kod waluty.")
+    if not re.fullmatch(r"[A-Z]{3}",base) or not re.fullmatch(r"[A-Z]{3}",quote): raise ValueError("Wpisz poprawne trzyliterowe kody walut.")
     if base==quote: return {"base":base,"quote":quote,"history":[],"rate":1,"last_updated":datetime.date.today().isoformat(),"source":"Frankfurter / ECB"}
     key=(base,quote,days)
     if key in FX_CACHE and time.time()-FX_CACHE[key][0]<900:return FX_CACHE[key][1]
