@@ -861,82 +861,102 @@ def stock_company_profile(symbol, name="", exchange="", country=""):
 
 
 def stock_history(symbol):
-    """Historia dzienna. Próbuje Stooq, a następnie publiczny wykres Yahoo Finance.
-    Dane są historyczne/opóźnione, nie są gwarantowanymi notowaniami na żywo.
-    """
+    """Historia dzienna z równoległym sprawdzaniem Stooq i Yahoo Finance."""
     symbol = symbol.strip()[:40]
     cache_key = symbol.casefold()
     cached = STOCK_CHART_CACHE.get(cache_key)
     if cached and time.time() - cached[0] < 1800:
         return cached[1]
 
-    errors = []
-    # Źródło 1: Stooq (CSV)
-    stooq_symbol = symbol.lower()
-    supported_stooq_suffixes=(".us", ".uk", ".de", ".pl")
-    if not stooq_symbol.endswith(supported_stooq_suffixes):
-        if "." in stooq_symbol:
-            stooq_symbol = ""  # unknown Stooq suffix: skip Stooq and try Yahoo with the original ticker
-        else:
+    def from_stooq():
+        stooq_symbol = symbol.lower()
+        supported = (".us", ".uk", ".de", ".pl")
+        if not stooq_symbol.endswith(supported):
+            if "." in stooq_symbol:
+                return None
             stooq_symbol += ".us"
-    try:
-        if not stooq_symbol: raise RuntimeError("Stooq nie obsługuje tego sufiksu rynku; używam Yahoo Finance")
         url = "https://stooq.com/q/d/l/?" + urlencode({"s": stooq_symbol, "i": "d"})
         request = Request(url, headers={"User-Agent": "Mozilla/5.0 Military and Economy Informations educational project", "Accept": "text/csv,*/*"})
-        with urlopen(request, timeout=15) as response:
+        with urlopen(request, timeout=9) as response:
             raw = response.read().decode("utf-8", errors="replace")
-        lines = raw.strip().splitlines()
-        history = []
-        if len(lines) > 1 and lines[0].lower().startswith("date,"):
-            for line in lines[1:]:
+        rows = []
+        raw_lines = raw.strip().splitlines()
+        if len(raw_lines) > 1 and raw_lines[0].lower().startswith("date,"):
+            currency = {".us":"USD",".de":"EUR",".pl":"PLN",".uk":"GBX"}.get("." + stooq_symbol.rsplit(".",1)[-1], "USD")
+            for line in raw_lines[1:]:
                 parts = line.split(",")
                 if len(parts) >= 5:
                     try:
-                        history.append({"date": parts[0], "close": float(parts[4]), "volume": int(float(parts[5])) if len(parts)>5 and parts[5] else None, "currency": ({".us":"USD",".de":"EUR",".pl":"PLN",".uk":"GBX",".jp":"JPY",".hk":"HKD",".ca":"CAD"}.get("."+stooq_symbol.rsplit(".",1)[-1],"USD"))})
+                        rows.append({"date":parts[0], "close":float(parts[4]),
+                                     "volume":int(float(parts[5])) if len(parts)>5 and parts[5] else None,
+                                     "currency":currency})
                     except (ValueError, TypeError):
-                        continue
-        if history:
-            result = {"symbol": symbol.upper(), "history": history[-180:], "source": "Stooq",
-                      "last_updated": history[-1]["date"],
-                      "note": "Historyczne notowania dzienne ze Stooq. Nie są to dane na żywo; dostępność zależy od symbolu i rynku."}
-            STOCK_CHART_CACHE[cache_key] = (time.time(), result)
-            return result
-        errors.append("Stooq nie zwrócił serii dla tego symbolu")
-    except Exception as exc:
-        errors.append("Stooq: " + str(exc)[:180])
+                        pass
+        return rows or None
 
-    # Źródło 2: Yahoo Finance chart endpoint (bez klucza; endpoint nieoficjalny i może ograniczać ruch).
-    yahoo_symbol = symbol.upper()
-    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
-        try:
-            url = f"https://{host}/v8/finance/chart/{yahoo_symbol}?" + urlencode({"range": "1y", "interval": "1d"})
-            request = Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36", "Accept": "application/json"})
-            payload = fetch_json_request(request, timeout=18)
-            chart = (payload.get("chart") or {})
-            if chart.get("error"):
-                raise RuntimeError(str(chart["error"].get("description") or "Błąd dostawcy danych"))
-            item = (chart.get("result") or [None])[0]
-            if not item:
-                raise RuntimeError("Brak historii dla symbolu")
-            timestamps = item.get("timestamp") or []
-            quotes = (((item.get("indicators") or {}).get("quote") or [{}])[0])
-            closes = quotes.get("close") or []
-            history = []
-            for stamp, close in zip(timestamps, closes):
-                if close is None:
-                    continue
-                history.append({"date": time.strftime("%Y-%m-%d", time.gmtime(stamp)), "close": float(close), "volume": None, "currency": (item.get("meta") or {}).get("currency", "")})
-            if not history:
-                raise RuntimeError("Dostawca nie zwrócił notowań zamknięcia")
-            result = {"symbol": symbol.upper(), "history": history[-180:], "source": "Yahoo Finance",
-                      "last_updated": history[-1]["date"],
-                      "note": "Historyczne notowania dzienne z Yahoo Finance. Źródło może ograniczać automatyczne zapytania; dane nie są gwarantowane jako czasu rzeczywistego."}
-            STOCK_CHART_CACHE[cache_key] = (time.time(), result)
-            return result
-        except Exception as exc:
-            errors.append(host + ": " + str(exc)[:180])
+    def from_yahoo():
+        last_error = None
+        for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+            try:
+                url = f"https://{host}/v8/finance/chart/{symbol.upper()}?" + urlencode({"range":"1y","interval":"1d"})
+                request = Request(url, headers={"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36","Accept":"application/json"})
+                payload = fetch_json_request(request, timeout=8)
+                chart = payload.get("chart") or {}
+                if chart.get("error"):
+                    raise RuntimeError(str(chart["error"].get("description") or "Błąd dostawcy"))
+                item = (chart.get("result") or [None])[0]
+                if not item:
+                    raise RuntimeError("Brak historii dla symbolu")
+                timestamps = item.get("timestamp") or []
+                quotes = (((item.get("indicators") or {}).get("quote") or [{}])[0])
+                currency = (item.get("meta") or {}).get("currency", "")
+                rows = [{"date":time.strftime("%Y-%m-%d",time.gmtime(stamp)),
+                         "close":float(close),"volume":None,"currency":currency}
+                        for stamp,close in zip(timestamps,quotes.get("close") or []) if close is not None]
+                if rows:
+                    return rows
+            except Exception as exc:
+                last_error = exc
+        if last_error:
+            raise last_error
+        return None
 
-    raise RuntimeError("Nie udało się pobrać historii tej spółki. " + " | ".join(errors))
+    errors = []
+    executor = ThreadPoolExecutor(max_workers=2)
+    futures = {"Stooq":executor.submit(from_stooq), "Yahoo Finance":executor.submit(from_yahoo)}
+    histories = []
+    try:
+        from concurrent.futures import as_completed
+        for future in as_completed(list(futures.values()), timeout=11):
+            provider = next(name for name, item in futures.items() if item is future)
+            try:
+                rows = future.result()
+                if rows:
+                    histories.append((provider, rows))
+            except Exception as exc:
+                errors.append(provider + ": " + str(exc)[:120])
+    except TimeoutError:
+        errors.append("Część źródeł przekroczyła limit czasu.")
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    if histories:
+        # Preferuj serię z większą liczbą obserwacji, bez utraty alternatywnego źródła.
+        provider, history = max(histories, key=lambda item: len(item[1]))
+        result = {"symbol":symbol.upper(), "history":history[-180:], "source":provider,
+                  "last_updated":history[-1]["date"],
+                  "note":"Historyczne notowania dzienne. Źródła publiczne mogą publikować dane z opóźnieniem; nie są to gwarantowane notowania na żywo."}
+        if len(histories) > 1:
+            result["available_sources"] = [name for name, _ in histories]
+        STOCK_CHART_CACHE[cache_key] = (time.time(), result)
+        return result
+
+    # Stale-if-error: ostatnia dobra seria jest lepsza niż pusty wykres.
+    if cached:
+        stale = dict(cached[1])
+        stale["note"] = "Pokazano ostatnio zapisane notowania; dostawcy chwilowo nie odpowiadają."
+        return stale
+    raise RuntimeError("Nie udało się pobrać historii z Stooq ani Yahoo Finance. Spróbuj ponownie.")
 
 
 def is_restricted_search(query):
@@ -1925,6 +1945,7 @@ async function loadComparison(forceRefresh=false){
   const suffix=forceRefresh?'?refresh=1':'';const [ra,rb]=await Promise.all([fetch('/api/country/'+encodeURIComponent(a)+suffix,{signal:AbortSignal.timeout(18000)}),fetch('/api/country/'+encodeURIComponent(b)+suffix,{signal:AbortSignal.timeout(18000)})]);
   const [da,db]=await Promise.all([ra.json(),rb.json()]);if(!ra.ok||!rb.ok)throw Error(da.error||db.error||'Nie udało się pobrać danych państw.');if(token!==compareRequestToken)return;
   const root=$('comparison-columns');renderComparisonTable(root,da,db);
+  if(da.data_quality?.loading||db.data_quality?.loading){$('comparison-status').textContent=currentLanguage==='en'?'Data sources are still loading in the background…':'Źródła nadal pobierają dane w tle…';setTimeout(()=>{if(token===compareRequestToken)loadComparison(false);},5000);return;}
   const updated={pl:'Porównanie zaktualizowane.',en:'Comparison updated.',de:'Vergleich aktualisiert.',es:'Comparación actualizada.',zh:'比较已更新。',fr:'Comparaison mise à jour.',pt:'Comparação atualizada.',ru:'Сравнение обновлено.',ja:'比較を更新しました。',it:'Confronto aggiornato.',ar:'تم تحديث المقارنة.'};const qa=da.data_quality||{},qb=db.data_quality||{};const quality=currentLanguage==='en'?` Data availability: ${qa.available??'—'}/${qa.total??'—'} and ${qb.available??'—'}/${qb.total??'—'} indicators.`:` Dostępność: ${qa.available??'—'}/${qa.total??'—'} i ${qb.available??'—'}/${qb.total??'—'} wskaźników.`;$('comparison-status').textContent=updated[currentLanguage]+quality+' '+tr('Stolica jest pod nazwą każdego państwa i nie jest punktowana.');
  }catch(e){if(token===compareRequestToken)$('comparison-status').textContent=e.message;}
 }
@@ -1978,7 +1999,7 @@ function matchCurrency(text){const q=text.trim().toLowerCase();if(!q)return '';c
 async function loadCurrency(){const base=$('currency-base').value,quote=$('currency-quote').value;$('currency-value').textContent='Pobieranie danych…';try{const r=await fetch('/api/currency/history?base='+base+'&quote='+quote);const d=await r.json();if(!r.ok)throw Error(d.error);$('currency-detail').style.display='block';$('currency-value').textContent='1 '+base+' = '+Number(d.rate).toLocaleString(currentLanguage,{maximumFractionDigits:6})+' '+quote+' · '+d.last_updated+' · '+d.source;drawSimpleChart('currency-chart',d.history||[],base+'/'+quote);}catch(e){$('currency-value').textContent=e.message;}}
 $('currency-load').addEventListener('click',loadCurrency);loadCurrencies();
 function renderMoverRows(id,items,field){const root=$(id);root.innerHTML='';(items||[]).forEach(x=>{const row=document.createElement('div');row.className='mover-row';row.style.cursor='pointer';row.title='Otwórz szczegóły i wykres';row.addEventListener('click',()=>{if(id==='stock-gainers'||id==='stock-losers'){searchStocks(x.symbol,true);}else if(x.code){$('currency-base').value='EUR';$('currency-quote').value=x.code;loadCurrency();}});const a=document.createElement('span');a.textContent=(x.symbol||x.code)+' · '+(x.name||'');const b=document.createElement('b');b.textContent=(x.change_pct>0?'+':'')+x.change_pct+'%';row.append(a,b);root.append(row);});if(!items?.length)root.textContent='Brak dostępnych danych.';}
-async function loadMovers(){try{const r=await fetch('/api/markets/movers');const d=await r.json();if(!r.ok)throw Error(d.error);renderMoverRows('fx-gainers',d.gainers);renderMoverRows('fx-losers',d.losers);}catch(e){['fx-gainers','fx-losers'].forEach(id=>$(id).textContent='Dane chwilowo niedostępne.');}try{const marketCode=($('stock-movers-country')?.value||'US').trim();const r=await fetch('/api/markets/stock-movers?country='+encodeURIComponent(marketCode));const d=await r.json();if(!r.ok)throw Error(d.error);renderMoverRows('stock-gainers',d.gainers);renderMoverRows('stock-losers',d.losers);document.querySelector('#stock-gainers').parentElement.querySelector('b').textContent='Największe wzrosty · '+(d.period||'ostatnie dane');document.querySelector('#stock-losers').parentElement.querySelector('b').textContent='Największe spadki · '+(d.period||'ostatnie dane');$('stock-movers-updated').textContent=d.market_time||d.updated_at||'czas niedostępny';}catch(e){['stock-gainers','stock-losers'].forEach(id=>$(id).textContent='Dane chwilowo niedostępne.');}}
+async function loadMovers(){try{const r=await fetch('/api/markets/movers',{signal:AbortSignal.timeout(18000)});const d=await r.json();if(!r.ok)throw Error(d.error);renderMoverRows('fx-gainers',d.gainers);renderMoverRows('fx-losers',d.losers);}catch(e){['fx-gainers','fx-losers'].forEach(id=>$(id).textContent='Dane chwilowo niedostępne.');}try{const marketCode=($('stock-movers-country')?.value||'US').trim();const r=await fetch('/api/markets/stock-movers?country='+encodeURIComponent(marketCode));const d=await r.json();if(!r.ok)throw Error(d.error);renderMoverRows('stock-gainers',d.gainers);renderMoverRows('stock-losers',d.losers);document.querySelector('#stock-gainers').parentElement.querySelector('b').textContent='Największe wzrosty · '+(d.period||'ostatnie dane');document.querySelector('#stock-losers').parentElement.querySelector('b').textContent='Największe spadki · '+(d.period||'ostatnie dane');$('stock-movers-updated').textContent=d.market_time||d.updated_at||'czas niedostępny';}catch(e){['stock-gainers','stock-losers'].forEach(id=>$(id).textContent='Dane chwilowo niedostępne.');}}
 $('device-mode').value=localStorage.getItem('meai-device')||'auto';function setDevice(){const v=$('device-mode').value;localStorage.setItem('meai-device',v);document.body.dataset.device=v==='auto'?(innerWidth<600?'phone':innerWidth<1000?'tablet':'computer'):v;}$('device-save').addEventListener('click',setDevice);window.addEventListener('resize',()=>{if($('device-mode').value==='auto')setDevice();});setDevice();
 $('avatar-save').addEventListener('click',async()=>{const f=$('avatar-file').files[0];if(!f)return alert('Wybierz plik graficzny.');if(f.size>1500000)return alert('Maksymalny rozmiar zdjęcia to 1,5 MB.');const reader=new FileReader();reader.onload=async()=>{const r=await fetch('/api/profile/avatar',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({data:reader.result})});const d=await r.json();if(!r.ok)alert(d.error||'Błąd zapisu');else $('avatar-preview').src=d.avatar;};reader.readAsDataURL(f);});
 
@@ -1991,7 +2012,7 @@ const initialView=location.hash.replace('#','');if(['dashboard','country','compa
 let stockTimer=null, activeStock=null, stockSearchToken=0, stockDisplayCurrency='AUTO';
 $('stock-query').addEventListener('input',()=>{stockSearchToken++;clearTimeout(stockTimer);const q=$('stock-query').value.trim();if(q.length<2){$('stock-suggestions').hidden=true;return;}stockTimer=setTimeout(()=>searchStocks(q,false),300);});
 $('stock-search-button').addEventListener('click',()=>searchStocks($('stock-query').value,true));$('stock-query').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();const q=$('stock-query').value.trim();if(/^[A-Za-z0-9.^_-]{1,20}$/.test(q))openStock({symbol:q.toUpperCase(),name:q.toUpperCase(),exchange:'Manually entered ticker',country:''});else searchStocks(q,true);}});
-async function searchStocks(q,openFirst){q=(q||'').trim();if(q.length<2)return;const token=++stockSearchToken;$('stock-status').textContent=tr('Wyszukiwanie spółek…');try{const r=await fetch('/api/stocks/search?q='+encodeURIComponent(q));const d=await r.json();if(token!==stockSearchToken)return;if(!r.ok)throw Error(d.error||tr('Błąd wyszukiwania'));const box=$('stock-suggestions');box.innerHTML='';(d.results||[]).forEach(item=>{const el=document.createElement('div');el.className='suggestion';const name=document.createElement('b');name.textContent=item.name+' ('+item.symbol+')';const meta=document.createElement('small');meta.textContent=[item.exchange,item.country].filter(Boolean).join(' · ');el.append(name,meta);el.addEventListener('click',()=>openStock(item));box.appendChild(el);});box.hidden=!(d.results||[]).length;const tickerLike=/^[A-Za-z0-9.^_-]{1,20}$/.test(q)&&(openFirst||/^[A-Z0-9.^_-]+$/.test(q)||/[0-9.^_-]/.test(q));if(d.results?.length){$('stock-status').textContent=tr('Znaleziono wyniki wyszukiwania. Wybierz firmę.');if(openFirst)openStock(d.results[0]);}else if(tickerLike){$('stock-status').textContent=tr('Sprawdzam ticker bezpośrednio…');if(openFirst||q===q.toUpperCase())openStock({symbol:q.toUpperCase(),name:q.toUpperCase(),exchange:'',country:''});}else{$('stock-status').textContent=tr('Nie znaleziono firmy w katalogu. Spróbuj wpisać ticker.');}}catch(e){if(token===stockSearchToken){const tickerLike=/^[A-Za-z0-9.^_-]{1,20}$/.test(q)&&(openFirst||/^[A-Z0-9.^_-]+$/.test(q)||/[0-9.^_-]/.test(q));$('stock-status').textContent=tickerLike?tr('Katalog chwilowo niedostępny — sprawdzam ticker bezpośrednio…'):tr('Wyszukiwanie jest chwilowo niedostępne.');if(tickerLike&&(openFirst||q===q.toUpperCase()))openStock({symbol:q.toUpperCase(),name:q.toUpperCase(),exchange:'',country:''});}}}
+async function searchStocks(q,openFirst){q=(q||'').trim();if(q.length<2)return;const token=++stockSearchToken;$('stock-status').textContent=tr('Wyszukiwanie spółek…');try{const r=await fetch('/api/stocks/search?q='+encodeURIComponent(q),{signal:AbortSignal.timeout(9000)});const d=await r.json();if(token!==stockSearchToken)return;if(!r.ok)throw Error(d.error||tr('Błąd wyszukiwania'));const box=$('stock-suggestions');box.innerHTML='';(d.results||[]).forEach(item=>{const el=document.createElement('div');el.className='suggestion';const name=document.createElement('b');name.textContent=item.name+' ('+item.symbol+')';const meta=document.createElement('small');meta.textContent=[item.exchange,item.country].filter(Boolean).join(' · ');el.append(name,meta);el.addEventListener('click',()=>openStock(item));box.appendChild(el);});box.hidden=!(d.results||[]).length;const tickerLike=/^[A-Za-z0-9.^_-]{1,20}$/.test(q)&&(openFirst||/^[A-Z0-9.^_-]+$/.test(q)||/[0-9.^_-]/.test(q));if(d.results?.length){$('stock-status').textContent=tr('Znaleziono wyniki wyszukiwania. Wybierz firmę.');if(openFirst)openStock(d.results[0]);}else if(tickerLike){$('stock-status').textContent=tr('Sprawdzam ticker bezpośrednio…');if(openFirst||q===q.toUpperCase())openStock({symbol:q.toUpperCase(),name:q.toUpperCase(),exchange:'',country:''});}else{$('stock-status').textContent=tr('Nie znaleziono firmy w katalogu. Spróbuj wpisać ticker.');}}catch(e){if(token===stockSearchToken){const tickerLike=/^[A-Za-z0-9.^_-]{1,20}$/.test(q)&&(openFirst||/^[A-Z0-9.^_-]+$/.test(q)||/[0-9.^_-]/.test(q));$('stock-status').textContent=tickerLike?tr('Katalog chwilowo niedostępny — sprawdzam ticker bezpośrednio…'):tr('Wyszukiwanie jest chwilowo niedostępne.');if(tickerLike&&(openFirst||q===q.toUpperCase()))openStock({symbol:q.toUpperCase(),name:q.toUpperCase(),exchange:'',country:''});}}}
 let activeStockPoints=[],activeStockDisplayPoints=[],stockOriginalCurrency='';
 async function applyStockCurrency(){
  const typed=($('stock-display-currency-manual').value||'').trim().toUpperCase();const selected=typed||$('stock-display-currency').value;stockDisplayCurrency=selected||'AUTO';
@@ -2024,7 +2045,7 @@ async function openStock(item){
  activeStockPoints=[];activeStockDisplayPoints=[];
  drawStockChart([], true);
  try{
-  const r=await fetch('/api/stocks/history?symbol='+encodeURIComponent(item.symbol));
+  const r=await fetch('/api/stocks/history?symbol='+encodeURIComponent(item.symbol),{signal:AbortSignal.timeout(15000)});
   const d=await r.json();if(!r.ok)throw Error(d.error||'Brak historii');
   activeStockPoints=d.history||[];activeStockDisplayPoints=activeStockPoints;stockOriginalCurrency=activeStockPoints[activeStockPoints.length-1]?.currency||'';
   requestAnimationFrame(()=>drawStockChart(activeStockDisplayPoints));if(stockDisplayCurrency!=='AUTO')await applyStockCurrency();
@@ -2186,7 +2207,7 @@ def fx_history(base, quote, days=30):
     if key in FX_CACHE and time.time()-FX_CACHE[key][0]<900:return FX_CACHE[key][1]
     end=datetime.date.today();start=end-datetime.timedelta(days=days*2)
     url="https://api.frankfurter.dev/v2/rates?"+urlencode({"from":start.isoformat(),"to":end.isoformat(),"base":base,"quotes":quote})
-    data=fetch_json(url,timeout=15); hist=[{"date":row.get("date"),"close":float(row.get("rate")),"currency":quote} for row in data if row.get("quote")==quote and row.get("rate") is not None]
+    data=fetch_json(url,timeout=8); hist=[{"date":row.get("date"),"close":float(row.get("rate")),"currency":quote} for row in data if row.get("quote")==quote and row.get("rate") is not None]
     if not hist: raise RuntimeError("Dostawca nie zwrócił kursu dla tej pary.")
     out={"base":base,"quote":quote,"history":hist[-90:],"rate":hist[-1]["close"],"last_updated":hist[-1]["date"],"source":"Frankfurter API / European Central Bank"}
     FX_CACHE[key]=(time.time(),out);return out
@@ -2248,20 +2269,26 @@ def stock_movers(country="US"):
             raise last_error
         return []
 
+    pool = ThreadPoolExecutor(max_workers=2)
+    fg = pool.submit(screen, "day_gainers")
+    fl = pool.submit(screen, "day_losers")
+    gainers, losers = [], []
     try:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            fg = pool.submit(screen, "day_gainers")
-            fl = pool.submit(screen, "day_losers")
+        from concurrent.futures import as_completed
+        for future in as_completed((fg, fl), timeout=16):
             try:
-                gainers = fg.result(timeout=32)
+                rows = future.result()
+                if future is fg:
+                    gainers = rows
+                else:
+                    losers = rows
             except Exception as exc:
-                gainers = []
-                errors.append("day_gainers: " + str(exc)[:120])
-            try:
-                losers = fl.result(timeout=32)
-            except Exception as exc:
-                losers = []
-                errors.append("day_losers: " + str(exc)[:120])
+                errors.append("ranking: " + str(exc)[:120])
+    except TimeoutError:
+        errors.append("Dostawca rankingu przekroczył limit czasu.")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    try:
         gainers = sorted((x for x in gainers if x["change_pct"] > 0), key=lambda x: x["change_pct"], reverse=True)[:20]
         losers = sorted((x for x in losers if x["change_pct"] < 0), key=lambda x: x["change_pct"])[:20]
         if not gainers and not losers:
@@ -2292,7 +2319,7 @@ def currency_movers():
     currency_catalog()
     quotes=",".join(code for code in CURRENCIES if code!="EUR")
     url="https://api.frankfurter.dev/v2/rates?"+urlencode({"from":start.isoformat(),"to":end.isoformat(),"base":"EUR","quotes":quotes})
-    data=fetch_json(url,timeout=15); by_code={}
+    data=fetch_json(url,timeout=8); by_code={}
     for row in data:
         code=row.get("quote");date=row.get("date");rate=row.get("rate")
         if code and date and rate is not None:by_code.setdefault(code,[]).append((date,float(rate)))
